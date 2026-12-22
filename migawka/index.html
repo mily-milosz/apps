@@ -12,7 +12,7 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="icon-192.png">
-<link rel="stylesheet" href="style.css?v=3">
+<link rel="stylesheet" href="style.css?v=4">
 </head>
 <body data-view="start">
 
@@ -24,6 +24,20 @@
       <p class="lead">Zeskanuj ten kod aparatem drugiego urządzenia. Robisz to tylko raz.</p>
       <div class="qr" id="qr" role="img" aria-label="Kod QR do sparowania"></div>
       <p class="code" id="code" aria-label="Kod parowania"></p>
+    </div>
+    <div class="fix" data-fix hidden>
+      <p><b data-fixtitle></b></p>
+      <p>Najprościej otwórz Migawkę w Chrome, najlepiej na obu urządzeniach.</p>
+      <a class="btn solid" data-chrome>Otwórz w Chrome</a>
+      <div data-brave>
+        <p>Albo zostań w Brave i zmień jedno ustawienie:</p>
+        <ol>
+          <li>Otwórz menu Brave, potem Ustawienia.</li>
+          <li>Wejdź w „Brave Shields &amp; privacy” (Tarcze i prywatność).</li>
+          <li>W pozycji z nazwą WebRTC wybierz pierwszą opcję, „Default” (Domyślne).</li>
+          <li>Zamknij Brave, otwórz ponownie i wróć na tę stronę.</li>
+        </ol>
+      </div>
     </div>
     <form class="pair-type" id="join">
       <label for="joinCode">Nie da się zeskanować? Otwórz tę stronę na drugim urządzeniu i przepisz tutaj jego kod.</label>
@@ -45,6 +59,20 @@
     <p class="lead" id="waitLead">Otwórz na nim Migawkę. Połączą się same.</p>
     <p class="net" data-net aria-live="polite"></p>
     <p class="tiny" data-info></p>
+    <div class="fix" data-fix hidden>
+      <p><b data-fixtitle></b></p>
+      <p>Najprościej otwórz Migawkę w Chrome, najlepiej na obu urządzeniach.</p>
+      <a class="btn solid" data-chrome>Otwórz w Chrome</a>
+      <div data-brave>
+        <p>Albo zostań w Brave i zmień jedno ustawienie:</p>
+        <ol>
+          <li>Otwórz menu Brave, potem Ustawienia.</li>
+          <li>Wejdź w „Brave Shields &amp; privacy” (Tarcze i prywatność).</li>
+          <li>W pozycji z nazwą WebRTC wybierz pierwszą opcję, „Default” (Domyślne).</li>
+          <li>Zamknij Brave, otwórz ponownie i wróć na tę stronę.</li>
+        </ol>
+      </div>
+    </div>
     <div class="col">
       <button class="btn" type="button" data-act="showcode" id="showCode">Pokaż kod parowania</button>
       <button class="btn" type="button" data-act="unpair">Sparuj od nowa</button>
@@ -186,6 +214,6 @@
 
 <script src="lib/peerjs.min.js"></script>
 <script src="lib/qrcode.js"></script>
-<script src="app.js?v=3"></script>
+<script src="app.js?v=4"></script>
 </body>
 </html>

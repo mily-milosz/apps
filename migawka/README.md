@@ -30,6 +30,10 @@ Gdy urządzenia długo się szukają, na ekranie pojawia się opis stanu (wersja
 - Gdy zwykły podgląd wideo nie ruszy w kilka sekund, włącza się zapasowy, około 9 klatek na sekundę.
 - Internet jest potrzebny do odnalezienia się urządzeń. Oba powinny być w tej samej sieci Wi-Fi, bo aplikacja nie ma serwera pośredniczącego.
 
+## Przeglądarka
+
+Najpewniej działa Chrome na obu urządzeniach. Brave może ukrywać adres urządzenia w sieci domowej i wtedy połączenie bezpośrednie się nie udaje. Migawka sprawdza to po otwarciu i pokazuje wskazówkę. W Brave na Androidzie: Ustawienia, Brave Shields & privacy, WebRTC IP handling policy, opcja Default.
+
 ## Prywatność
 
 Obraz i zdjęcia idą między urządzeniami szyfrowanym połączeniem WebRTC i nigdzie się nie zapisują. Publiczny serwer PeerJS pomaga urządzeniom się tylko odnaleźć. Kod parowania zna tylko para urządzeń: kto go ma, może się połączyć, więc nie udostępniaj zrzutu ekranu z kodem.

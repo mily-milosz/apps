@@ -12,6 +12,7 @@
 'use strict';
 
 const V = 3;                                  // wersja protokołu; oba urządzenia muszą mieć tę samą
+const BUILD = 4;                              // numer wydania, tylko do opisu stanu
 const $ = id => document.getElementById(id);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const withTimeout = (p, ms) => Promise.race([p, sleep(ms).then(() => { throw new Error('timeout'); })]);
@@ -177,6 +178,43 @@ async function startLink() {
   });
 }
 
+/* Niektóre przeglądarki (Brave) ukrywają adres urządzenia w sieci domowej.
+ * Bez niego dwa urządzenia nie połączą się wprost, więc sprawdzamy to od razu. */
+let reach = 'nieznane';                       // 'lokalny' | 'ukryty' | 'brak'
+async function checkReach() {
+  if (dormant || link.ready) return;
+  let host = false, pub = false;
+  try {
+    const pc = new RTCPeerConnection(ICE);
+    pc.createDataChannel('x');
+    const done = new Promise(ok => {
+      pc.onicecandidate = e => {
+        if (!e.candidate) return ok();
+        const c = e.candidate.candidate;
+        if (/ typ host/.test(c) && / udp /i.test(c)) { host = true; ok(); }
+        if (/ typ srflx/.test(c)) pub = true;
+      };
+    });
+    await pc.setLocalDescription(await pc.createOffer());
+    await Promise.race([done, sleep(3500)]);
+    pc.onicecandidate = null; pc.close();
+  } catch { /* WebRTC wyłączone */ }
+  reach = host ? 'lokalny' : pub ? 'ukryty' : 'brak';
+  renderReach();
+}
+function renderReach() {
+  const bad = reach === 'ukryty' || reach === 'brak', brave = !!navigator.brave;
+  document.querySelectorAll('[data-fix]').forEach(box => {
+    box.hidden = !bad;
+    box.querySelector('[data-brave]').hidden = !brave;
+    box.querySelector('[data-fixtitle]').textContent = (brave ? 'Brave' : 'Ta przeglądarka') + ' ukrywa to urządzenie w sieci domowej, dlatego połączenie może się nie udać.';
+    const a = box.querySelector('[data-chrome]');
+    a.hidden = !/Android/.test(navigator.userAgent);
+    // przy dzwoniącym urządzeniu przenosimy też kod, żeby nie skanować od nowa
+    a.href = `intent://${location.host}${location.pathname}${pair.side === 'b' ? '#p=' + pair.code : ''}#Intent;scheme=https;package=com.android.chrome;end`;
+  });
+}
+
 function nextSlot() { link.slot = (link.slot + 1) % SLOTS; }
 
 function waitingText() {
@@ -296,10 +334,12 @@ setInterval(() => {
 // po kilkunastu sekundach mówimy, co konkretnie nie działa
 function waitInfo() {
   const s = Math.round((Date.now() - link.waitFrom) / 1000);
-  const text = s < 14 ? '' : `wersja ${V}, ${pair.side === 'a' ? 'czeka' : 'dzwoni'}, serwer: ${link.server ? 'jest' : 'brak'}, próby: ${link.rounds}, odpowiedź: ${link.answered ? 'jest' : 'brak'}`;
+  const text = s < 14 ? '' : `wersja ${BUILD}, adres: ${reach}, ${pair.side === 'a' ? 'czeka' : 'dzwoni'}, serwer: ${link.server ? 'jest' : 'brak'}, próby: ${link.rounds}, odpowiedź: ${link.answered ? 'jest' : 'brak'}`;
   document.querySelectorAll('[data-info]').forEach(e => { e.textContent = text; });
   if (s < 14 || !link.server) return;
-  if (link.answered) net('Urządzenia się widzą, ale nie mogą się połączyć bezpośrednio. Wyłącz VPN i sieć dla gości, oba podłącz do tego samego Wi-Fi.', true);
+  if (link.answered) net(reach === 'lokalny'
+    ? 'Drugie urządzenie odpowiada, ale nie da się z nim połączyć. Prawdopodobnie jego przeglądarka ukrywa adres w sieci. Otwórz na nim Migawkę w Chrome.'
+    : 'Drugie urządzenie odpowiada, ale nie da się z nim połączyć.', true);
   else if (pair.side === 'b') net('Drugie urządzenie nie odpowiada. Otwórz na nim Migawkę albo odśwież tam stronę. Jeśli to nie pomoże, sparuj od nowa.');
 }
 
@@ -309,7 +349,7 @@ document.addEventListener('visibilitychange', () => {
   if (document.hidden) { hiddenAt = Date.now(); return; }
   keepAwake();
   if (link.ready) { if (Date.now() - link.seen > 5000) setTimeout(() => { if (link.ready && Date.now() - link.seen > 5000) lost(); }, 1500); }
-  else if (Date.now() - hiddenAt > 4000) startLink();
+  else { checkReach(); if (Date.now() - hiddenAt > 4000) startLink(); }
   watch.at = Date.now();
   if (role.r === 'cam' && document.body.dataset.view === 'main') {
     if (!cam.track || cam.track.readyState !== 'live' || cam.track.muted) openCamera();
@@ -743,7 +783,7 @@ const hasPicture = () => watch.webrtc || (watch.jpg && watch.jpgAt > 0);
 // krótki opis stanu — do ustawień i na ekran, gdy obrazu długo nie ma
 function state() {
   const s = camState || {};
-  return `wersja ${V}, aparat: ${s.err ? 'błąd' : s.live ? `działa ${s.res || ''} ${s.fps || ''}`.trim() : 'nie działa'}, wideo: ${vid ? vid.pc.connectionState + '/' + vid.pc.iceConnectionState : 'brak'}, podgląd: ${role.r === 'cam' ? (framing ? 'zapasowy' : 'zwykły') : watch.webrtc ? 'zwykły' : watch.jpgAt ? 'zapasowy' : 'brak'}`;
+  return `wersja ${BUILD}, aparat: ${s.err ? 'błąd' : s.live ? `działa ${s.res || ''} ${s.fps || ''}`.trim() : 'nie działa'}, wideo: ${vid ? vid.pc.connectionState + '/' + vid.pc.iceConnectionState : 'brak'}, podgląd: ${role.r === 'cam' ? (framing ? 'zapasowy' : 'zwykły') : watch.webrtc ? 'zwykły' : watch.jpgAt ? 'zapasowy' : 'brak'}`;
 }
 async function route() {
   try {
@@ -1022,7 +1062,7 @@ function joinWith(code) {
   $('joinErr').textContent = '';
   net('Łączę…');
   forceCode = false;
-  startLink(); showIdle();
+  startLink(); showIdle(); renderReach();
 }
 
 function unpair() {
@@ -1032,7 +1072,7 @@ function unpair() {
   pair = { code: newCode(), side: 'a', paired: false }; store.set('pair', pair);
   saveRole(null, 0);
   forceCode = true; net(''); link.waitFrom = Date.now(); link.answered = false;
-  startLink(); showIdle();
+  startLink(); showIdle(); checkReach();
 }
 
 $('join').addEventListener('submit', e => {
@@ -1104,5 +1144,6 @@ if (!window.isSecureContext) {
   const joined = fromHash();
   showIdle();
   if (!joined) startLink();
+  checkReach();
 }
 })();

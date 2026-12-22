@@ -85,6 +85,9 @@ h2{font-size:22px;font-weight:600}
 .who.spec{font-weight:500}
 .who.rec{background:var(--rec);font-variant-numeric:tabular-nums}
 .tiny{font-size:14px;line-height:1.35;overflow-wrap:anywhere}
+.fix{display:grid;gap:12px;padding:16px;border-radius:8px;border:1.5px solid var(--ink);background:#f7dc8a;font-size:16px}
+.fix .btn{justify-self:start;text-decoration:none;display:inline-flex;align-items:center}
+.fix ol{margin:8px 0 0;padding-left:22px;display:grid;gap:5px}
 .tiny:empty{display:none}
 .plate .tiny{color:var(--ink-2)}
 .msg .tiny{color:#c9cecb}
@@ -155,7 +158,8 @@ h2{font-size:22px;font-weight:600}
   .pair{max-width:820px;grid-template-columns:auto 1fr;gap:20px 48px;align-items:start}
   .pair-show{max-width:300px}
   .pair-type{border-top:0;border-left:1.5px solid var(--satin-lo);padding:6px 0 6px 48px;align-self:center}
-  .pair .net,.pair .tiny{grid-column:1/-1}
+  .pair .net,.pair .tiny,.pair .fix{grid-column:1/-1}
+  .pair .fix{max-width:640px;order:-1}
 }
 @media (orientation:landscape) and (max-height:480px){
   .panel{width:calc(300px + var(--sar));grid-template:"m m m" auto "t t t" auto "l s r" 1fr / 1fr auto 1fr;gap:8px}
