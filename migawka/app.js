@@ -4,12 +4,14 @@
  *  1. Dwa urządzenia dzielą jeden tajny kod (QR). Z kodu liczone są ich adresy
  *     na publicznym serwerze PeerJS, który służy tylko do odnalezienia się.
  *  2. Dalej wszystko idzie bezpośrednio między urządzeniami (WebRTC, szyfrowane):
- *     polecenia i pełne zdjęcia kanałem danych, podgląd osobnym połączeniem wideo.
+ *     polecenia i pliki kanałem danych, podgląd osobnym połączeniem wideo.
+ *     Gdy wideo nie rusza, podgląd idzie kanałem danych jako kolejne zdjęcia JPEG.
  *  3. Jedno urządzenie ma rolę "cam" (aparat), drugie "remote" (pilot).
  */
 (() => {
 'use strict';
 
+const V = 2;                                  // wersja protokołu; oba urządzenia muszą mieć tę samą
 const $ = id => document.getElementById(id);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const withTimeout = (p, ms) => Promise.race([p, sleep(ms).then(() => { throw new Error('timeout'); })]);
@@ -45,7 +47,7 @@ if (!token) { token = newCode() + newCode(); store.set('token', token); }
 
 let role = store.get('role', { r: null, rev: 0 });
 let settings = Object.assign(
-  { saveCam: true, saveRemote: false, full: true, sound: true, timer: 0, rev: 0 },
+  { saveCam: true, saveRemote: false, full: true, sound: true, mic: true, timer: 0, mode: 'photo', fps: 30, rev: 0 },
   store.get('settings', {}));
 
 const myKind = Math.min(screen.width, screen.height) >= 600 ? 'tablet' : 'telefon';
@@ -95,8 +97,7 @@ function toast(text, ms = 3500) {
 /* ------------------------------------------------------------ łącze */
 
 const PEER_OPTS = window.MIGAWKA_PEER || {};
-const ICE = { iceServers: [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] },
-  ...peerjs.util.defaultConfig.iceServers.slice(1)] };
+const ICE = { iceServers: [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] }] };
 
 const link = { gen: 0, peer: null, conn: null, pending: null, ready: false, seen: 0, ids: null, restartT: 0, since: 0 };
 
@@ -162,8 +163,11 @@ function dial(gen) {
   if (!c) return restartLink(1500);
   bind(c, gen);
   setTimeout(() => {                          // ani odmowy, ani połączenia — zaczynamy od zera
-    if (gen === link.gen && !link.ready && link.pending === c) restartLink(0);
-  }, 12000);
+    if (gen === link.gen && !link.ready && link.pending === c) {
+      net('Urządzenia się widzą, ale sieć blokuje połączenie. Podłącz oba do tego samego Wi-Fi.', true);
+      restartLink(2500);
+    }
+  }, 14000);
 }
 
 function bind(c, gen) {
@@ -171,13 +175,20 @@ function bind(c, gen) {
   const live = () => gen === link.gen;
   link.pending = c;
   if (pair.side === 'a') setTimeout(() => { if (live() && link.pending === c) link.pending = null; }, 12000);
-  const hello = () => raw(c, { t: 'hello', proof: link.ids.myProof, kind: myKind, role, settings });
+  const hello = () => raw(c, { t: 'hello', v: V, proof: link.ids.myProof, kind: myKind, role, settings });
   c.on('open', () => { if (live()) hello(); });
   c.on('data', d => {
     if (!live()) return;
     if (authed) { if (link.conn === c) { link.seen = Date.now(); onData(d); } return; }
     let m; try { m = JSON.parse(d); } catch { return c.close(); }
     if (m.t !== 'hello' || m.proof !== link.ids.otherProof) return c.close();
+    if ((m.v || 1) !== V) {
+      const older = (m.v || 1) < V;
+      net(older ? 'Na drugim urządzeniu jest starsza wersja. Odśwież tam stronę.' : 'Jest nowsza wersja. Odśwież tę stronę.', true);
+      if (document.body.dataset.view === 'main') toast(older ? 'Odśwież stronę na drugim urządzeniu' : 'Odśwież tę stronę', 6000);
+      setTimeout(() => c.close(), 300);
+      return;
+    }
     authed = true;
     const old = link.conn;
     link.conn = c; link.pending = null; link.seen = Date.now();
@@ -212,7 +223,8 @@ function onReady(m) {
   if (m.role && m.role.r && wins(m.role.rev, role.rev)) saveRole(opposite(m.role.r), m.role.rev);
 
   if (role.r) applyRole(); else { renderPick(); show('pick'); }
-  photos.forEach(p => { if (p.mine && !p.got) p.sent = false; });
+  items.forEach(p => { if (p.mine) { announce(p); if (p.want && !p.got) p.sent = false; } });
+  if (rec) tellRec();
   pump();
   keepAwake();
 }
@@ -221,6 +233,7 @@ function lost() {
   link.ready = false; link.conn = null; incoming = null;
   closeVideo();
   countdownStop();
+  if (role.r === 'remote') recState = null;
   showIdle();
   net('Połączenie przerwane. Łączę ponownie…');
   startLink();
@@ -241,6 +254,7 @@ document.addEventListener('visibilitychange', () => {
   keepAwake();
   if (link.ready) { if (Date.now() - link.seen > 5000) setTimeout(() => { if (link.ready && Date.now() - link.seen > 5000) lost(); }, 1500); }
   else if (Date.now() - hiddenAt > 4000) startLink();
+  watch.at = Date.now();
   if (role.r === 'cam' && document.body.dataset.view === 'main') {
     if (!cam.track || cam.track.readyState !== 'live' || cam.track.muted) openCamera();
   }
@@ -269,8 +283,12 @@ function onData(d) {
     case 'busy': if (role.r === 'remote') { busy = m.v; renderMain(); } break;
     case 'shot': if (role.r === 'remote') blink(); break;
     case 'fail': toast(m.text); break;
-    case 'photo': incoming = { ...m, parts: [], have: 0 }; progress(0); break;
-    case 'got': { const p = photos.find(p => p.id === m.id); if (p) p.got = true; break; }
+    case 'rec': if (role.r === 'remote') { recState = m.on ? { t0: Date.now() - m.ms } : null; renderMain(); } break;
+    case 'item': addRemoteItem(m.i); break;
+    case 'file': incoming = { ...m, parts: [], have: 0 }; progress(0); break;
+    case 'want': { const p = items.find(p => p.id === m.id && p.mine); if (p) { p.want = true; p.sent = p.got = false; pump(); } break; }
+    case 'got': { const p = items.find(p => p.id === m.id); if (p) p.got = true; break; }
+    case 'frames': if (role.r === 'cam') frames(m.on); break;
     case 'v-offer': case 'v-answer': case 'v-ice': onVideoSignal(m); break;
   }
 }
@@ -289,11 +307,11 @@ function chooseRole(r) {
 
 function applyRole() {
   countdownStop();
-  busy = false; camState = null;
-  closeVideo();
+  busy = false; camState = null; recState = null;
+  closeVideo(); frames(false); watchReset();
   show('main');
   if (role.r === 'cam') {
-    if (cam.track && cam.track.readyState === 'live') { cameraReady(); } else openCamera();
+    if (cam.track && cam.track.readyState === 'live' && cam.for === wanted()) { cameraReady(); describeCam(cam.track); } else openCamera();
   } else {
     closeCamera();
     $('video').srcObject = null;
@@ -301,25 +319,35 @@ function applyRole() {
   renderMain();
 }
 
-function takeSettings(s) { settings = { ...settings, ...s }; store.set('settings', settings); renderSettings(); }
+const wanted = () => settings.mode + (settings.mode === 'video' ? settings.fps + (settings.mic ? 'm' : '') : '');
+function settingsChanged() {
+  store.set('settings', settings); renderSettings(); renderMain();
+  if (role.r === 'cam' && cam.for && cam.for !== wanted() && !rec && document.body.dataset.view === 'main') openCamera();
+}
+function takeSettings(s) { settings = { ...settings, ...s }; settingsChanged(); }
 function changeSetting(k, v) {
   settings = { ...settings, [k]: v, rev: settings.rev + 1 };
-  store.set('settings', settings); renderSettings();
   send({ t: 'set', s: settings });
+  settingsChanged();
 }
 function renderSettings() {
   document.querySelectorAll('[data-set]').forEach(i => { i.checked = !!settings[i.dataset.set]; });
   document.querySelectorAll('#timer input').forEach(i => { i.checked = +i.value === +settings.timer; });
+  document.querySelectorAll('#mode input').forEach(i => { i.checked = i.value === settings.mode; });
+  document.querySelectorAll('#fps input').forEach(i => { i.checked = +i.value === +settings.fps; });
 }
 
 /* ------------------------------------------------------------ aparat */
 
-const cam = { stream: null, track: null, facing: store.get('facing', 'environment'), err: null, noStill: false, opening: 0, torch: false, zoom: null, hasTorch: false };
+const cam = { stream: null, track: null, facing: store.get('facing', 'environment'), err: null, noStill: false, opening: 0, torch: false, zoom: null, hasTorch: false, for: null, mic: null, res: '', fps: 0 };
 let camState = null;                          // stan aparatu widziany przez pilota
 let busy = false;
 
 function closeCamera() {
   cam.opening++;
+  if (rec) stopRec();
+  if (cam.mic) { cam.mic.getTracks().forEach(t => t.stop()); cam.mic = null; }
+  cam.for = null; cam.res = ''; cam.fps = 0;
   if (cam.stream) cam.stream.getTracks().forEach(t => { t.onended = null; t.stop(); });
   cam.stream = cam.track = null; cam.torch = false; cam.hasTorch = false; cam.zoom = null;
 }
@@ -327,17 +355,22 @@ function closeCamera() {
 async function openCamera() {
   closeCamera();
   const run = cam.opening;
-  cam.err = null; cam.noStill = false;
+  cam.err = null; cam.noStill = false; cam.for = wanted();
   tellCam({ opening: true });
   renderMain();
 
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
     return cameraFailed('Ta przeglądarka nie daje dostępu do aparatu. Otwórz stronę w Chrome przez https.');
   }
-  const still = 'ImageCapture' in window;
-  const size = { width: { ideal: still ? 1920 : 2560 }, height: { ideal: still ? 1440 : 1920 } };
-  const base = { facingMode: { ideal: cam.facing }, ...size, frameRate: { ideal: 30 } };
-  const tries = [{ ...base, zoom: true }, base, { facingMode: cam.facing }, true];
+  const film = settings.mode === 'video', still = 'ImageCapture' in window;
+  const size = film ? { width: { ideal: 1920 }, height: { ideal: 1080 } }
+    : { width: { ideal: still ? 1920 : 2560 }, height: { ideal: still ? 1440 : 1920 } };
+  const base = { facingMode: { ideal: cam.facing }, ...size, frameRate: { ideal: film ? +settings.fps : 30 } };
+  const tries = [base, { facingMode: cam.facing }, true];
+  if (film && +settings.fps === 60) {         // 60 kl./s tylko z tego samego obiektywu, w razie czego w 720p
+    const fast = { facingMode: { exact: cam.facing }, frameRate: { min: 50, ideal: 60 } };
+    tries.unshift({ ...fast, ...size }, { ...fast, width: { ideal: 1280 }, height: { ideal: 720 } });
+  }
   let stream = null, err = null;
   for (const video of tries) {
     try { stream = await navigator.mediaDevices.getUserMedia({ video, audio: false }); break; } catch (e) {
@@ -361,6 +394,8 @@ async function openCamera() {
   const f = track.getSettings && track.getSettings().facingMode;
   if (f === 'user' || f === 'environment') cam.facing = f;
   store.set('facing', cam.facing);
+  if (film && settings.mic) await openMic(run);
+  if (run !== cam.opening) return;
   cameraReady();
 
   await sleep(600);                           // możliwości obiektywu są znane dopiero po starcie strumienia
@@ -370,6 +405,38 @@ async function openCamera() {
     cam.hasTorch = !!c.torch;
     if (c.zoom && c.zoom.max > c.zoom.min) cam.zoom = { min: c.zoom.min, max: c.zoom.max, v: track.getSettings().zoom || c.zoom.min };
   } catch { /* brak danych o obiektywie */ }
+  await describeCam(track);
+}
+
+async function openMic(run) {
+  try {
+    const m = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: true } });
+    if (run !== cam.opening) return m.getTracks().forEach(t => t.stop());
+    cam.mic = m;
+  } catch {
+    if (run !== cam.opening) return;
+    const text = 'Brak zgody na mikrofon. Film nagra się bez dźwięku.';
+    toast(text, 5000); send({ t: 'fail', text });
+  }
+}
+
+// rzeczywista rozdzielczość i liczba klatek, a nie to, o co prosiliśmy
+async function describeCam(track) {
+  tellCam(); renderMain();
+  const v = $('video'), s = track.getSettings ? track.getSettings() : {};
+  let fps = Math.round(s.frameRate || 0);
+  if (v.requestVideoFrameCallback && settings.mode === 'video') {
+    const probe = () => withTimeout(new Promise(ok => v.requestVideoFrameCallback((now, m) => ok([now, m.presentedFrames]))), 1500);
+    try {
+      const a = await probe(); await sleep(1500); const b = await probe();
+      const real = (b[1] - a[1]) / (b[0] - a[0]) * 1000;
+      if (real > 5) fps = Math.round(real);
+    } catch { /* zostaje wartość deklarowana */ }
+  }
+  if (track !== cam.track) return;
+  const w = v.videoWidth || s.width || 0, h = v.videoHeight || s.height || 0;
+  cam.res = w ? Math.min(w, h) + 'p' : '';
+  cam.fps = [24, 25, 30, 50, 60].find(n => Math.abs(n - fps) <= 2) || fps;
   tellCam(); renderMain();
 }
 
@@ -382,7 +449,8 @@ function cameraReady() {
 function cameraFailed(text) { cam.err = text; tellCam(); renderMain(); }
 
 function tellCam(extra) {
-  camState = { err: cam.err, live: !!cam.track, facing: cam.facing, torch: cam.hasTorch ? cam.torch : null, zoom: cam.zoom, ...extra };
+  camState = { err: cam.err, live: !!cam.track, facing: cam.facing, torch: cam.hasTorch ? cam.torch : null, zoom: cam.zoom,
+    film: settings.mode === 'video', res: cam.res, fps: cam.fps, ...extra };
   send({ t: 'cam', s: camState });
 }
 
@@ -414,6 +482,7 @@ async function command(c, v) {
 let counting = 0;
 
 async function shoot() {
+  if (rec) return stopRec();
   if (counting) return countdownStop(true);
   if (busy || !cam.track) return;
   const total = +settings.timer || 0;
@@ -427,11 +496,12 @@ async function shoot() {
     }
     counting = 0; showCount(0); send({ t: 'count', n: 0 });
   }
+  if (settings.mode === 'video') return startRec();
   setBusy(true);
   try {
     const blob = await takePicture();
     blink(); send({ t: 'shot' }); click();
-    await addPhoto(blob, true);
+    await addMine(blob, 'photo');
   } catch (e) {
     const text = 'Zdjęcie się nie udało. Spróbuj jeszcze raz.';
     toast(text); send({ t: 'fail', text });
@@ -474,6 +544,54 @@ async function takePicture() {
   return new Promise((ok, no) => c.toBlob(b => b ? ok(b) : no(new Error('toBlob')), 'image/jpeg', .93));
 }
 
+/* --- film --- */
+
+let rec = null;                               // {mr, parts, t0, thumb}
+let recState = null;                          // {t0} — nagrywanie widziane przez pilota
+const badTypes = new Set();
+const TYPES = ['video/mp4;codecs=avc1.640028,mp4a.40.2', 'video/mp4;codecs=avc1.42E01F,mp4a.40.2', 'video/mp4;codecs=avc1.42E01F,opus', 'video/mp4',
+  'video/webm;codecs=h264,opus', 'video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'];
+
+function tellRec() { send({ t: 'rec', on: !!rec, ms: rec ? Date.now() - rec.t0 : 0 }); }
+
+async function startRec() {
+  const fail = () => { const text = 'Nagrywanie się nie udało. Spróbuj jeszcze raz.'; toast(text); send({ t: 'fail', text }); };
+  if (!cam.track || cam.track.readyState !== 'live') return fail();
+  if (!('MediaRecorder' in window)) { const text = 'Ta przeglądarka nie nagrywa filmów. Użyj Chrome.'; toast(text); return send({ t: 'fail', text }); }
+  beep(1320, .12); await sleep(settings.sound ? 180 : 0);
+  if (rec || !cam.track) return;
+
+  const type = TYPES.find(t => !badTypes.has(t) && MediaRecorder.isTypeSupported(t));
+  const s = cam.track.getSettings ? cam.track.getSettings() : {};
+  const px = (s.width || 1920) * (s.height || 1080), rate = px * 30 * .18 * (cam.fps > 40 ? 1.6 : 1);
+  const tracks = [cam.track, ...(cam.mic ? cam.mic.getAudioTracks().filter(t => t.readyState === 'live') : [])];
+  let mr;
+  try { mr = new MediaRecorder(new MediaStream(tracks), { ...(type ? { mimeType: type } : {}), videoBitsPerSecond: Math.min(24e6, Math.max(4e6, rate)), audioBitsPerSecond: 160000 }); }
+  catch { if (type) badTypes.add(type); return fail(); }
+
+  const me = rec = { mr, parts: [], t0: Date.now(), thumb: snap($('video'), $('video').videoWidth, $('video').videoHeight) };
+  const w = $('video').videoWidth, h = $('video').videoHeight;
+  mr.ondataavailable = e => { if (e.data && e.data.size) me.parts.push(e.data); };
+  mr.onerror = () => { me.failed = true; if (mr.state !== 'inactive') mr.stop(); };
+  mr.onstop = async () => {
+    if (rec === me) rec = null;
+    tellRec(); renderMain();
+    const blob = new Blob(me.parts, { type: (mr.mimeType || type || 'video/webm').split(';')[0] });
+    if (blob.size < 1000) { if (type) badTypes.add(type); return fail(); }
+    beep(660, .12);
+    if (me.failed) { const text = 'Nagranie przerwało się wcześniej. Zapisuję to, co jest.'; toast(text, 5000); send({ t: 'fail', text }); }
+    await addMine(blob, 'video', { w, h, thumb: me.thumb, dur: (me.t1 || Date.now()) - me.t0 });
+  };
+  try { mr.start(1000); } catch { rec = null; if (type) badTypes.add(type); return fail(); }
+  tellRec(); renderMain();
+}
+
+function stopRec() {
+  if (!rec) return;
+  rec.t1 = rec.t1 || Date.now();
+  if (rec.mr.state !== 'inactive') rec.mr.stop();
+}
+
 /* --- dźwięk --- */
 
 let ac = null;
@@ -498,8 +616,91 @@ function click() {
 
 /* ------------------------------------------------------------ podgląd na żywo */
 
+/* Zapasowy podgląd: pilot pilnuje, czy klatki naprawdę płyną. Jeśli nie,
+ * prosi aparat o zwykłe JPEG-i tym samym kanałem, którym idą polecenia. */
+const watch = { at: 0, webrtc: false, jpg: false, jpgAt: 0, cb: 0 };
+
+function watchReset() { watch.at = Date.now(); watch.webrtc = watch.jpg = false; watch.jpgAt = 0; $('frames').hidden = true; }
+
+function onFrame() {
+  watch.cb = 0;
+  if (role.r !== 'remote') return;
+  const first = !watch.webrtc;
+  watch.at = Date.now(); watch.webrtc = true;
+  if (first) renderMain();
+  arm();
+}
+function arm() {
+  const v = $('video');
+  if (!v.requestVideoFrameCallback) return;
+  if (watch.cb) v.cancelVideoFrameCallback(watch.cb);
+  watch.cb = v.requestVideoFrameCallback(onFrame);
+}
+let lastTime = 0;
+setInterval(() => {
+  if (role.r !== 'remote' || !link.ready || document.hidden || document.body.dataset.view !== 'main') return;
+  const v = $('video');
+  if (!v.requestVideoFrameCallback && v.currentTime !== lastTime && v.videoWidth) { lastTime = v.currentTime; onFrame(); }
+  if (!camState || !camState.live) { watch.at = Date.now(); return; }
+  const quiet = Date.now() - watch.at;
+  if (quiet > 3500 && !watch.jpg) { watch.jpg = true; watch.webrtc = false; send({ t: 'frames', on: true }); renderMain(); }
+  else if (quiet < 1500 && watch.jpg) { watch.jpg = false; watch.jpgAt = 0; $('frames').hidden = true; send({ t: 'frames', on: false }); renderMain(); }
+  else if (quiet > 3500 && Date.now() - watch.jpgAt > 6000) send({ t: 'frames', on: true });
+  if (quiet > 6000) renderMain();
+}, 1000);
+
+let framing = 0;
+async function frames(on) {
+  if (!on) { framing = 0; return; }
+  if (framing) return;
+  const run = framing = Date.now(), c = document.createElement('canvas'), v = $('video');
+  while (framing === run && link.ready && role.r === 'cam') {
+    const dc = link.conn.dataChannel;
+    if (v.videoWidth && !pumping && dc.bufferedAmount < 96 * 1024) {
+      const k = Math.min(1, 720 / Math.max(v.videoWidth, v.videoHeight));
+      c.width = Math.round(v.videoWidth * k); c.height = Math.round(v.videoHeight * k);
+      c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
+      const b = await new Promise(ok => c.toBlob(ok, 'image/jpeg', .6));
+      if (b && framing === run && link.ready) try { dc.send(pack(2, await b.arrayBuffer())); } catch { /* zaraz spróbuje znowu */ }
+    }
+    await sleep(80);
+  }
+  if (framing === run) framing = 0;
+}
+
+async function onJpeg(bytes) {
+  if (role.r !== 'remote' || !watch.jpg) return;
+  try {
+    const bmp = await createImageBitmap(new Blob([bytes], { type: 'image/jpeg' })), c = $('frames');
+    if (!watch.jpg) return;
+    if (c.width !== bmp.width || c.height !== bmp.height) { c.width = bmp.width; c.height = bmp.height; }
+    c.getContext('2d').drawImage(bmp, 0, 0); bmp.close();
+    const first = !watch.jpgAt;
+    watch.jpgAt = Date.now(); c.hidden = false;
+    if (first) renderMain();
+  } catch { /* uszkodzona klatka */ }
+}
+
+const hasPicture = () => watch.webrtc || (watch.jpg && watch.jpgAt > 0);
+
+// krótki opis stanu — do ustawień i na ekran, gdy obrazu długo nie ma
+function state() {
+  const s = camState || {};
+  return `wersja ${V}, aparat: ${s.err ? 'błąd' : s.live ? `działa ${s.res || ''} ${s.fps || ''}`.trim() : 'nie działa'}, wideo: ${vid ? vid.pc.connectionState + '/' + vid.pc.iceConnectionState : 'brak'}, podgląd: ${role.r === 'cam' ? (framing ? 'zapasowy' : 'zwykły') : watch.webrtc ? 'zwykły' : watch.jpgAt ? 'zapasowy' : 'brak'}`;
+}
+async function route() {
+  try {
+    const st = await link.conn.peerConnection.getStats(); let pairId = null, out = '';
+    st.forEach(x => { if (x.type === 'transport' && x.selectedCandidatePairId) pairId = x.selectedCandidatePairId; });
+    const cp = pairId && st.get(pairId);
+    if (cp) out = `, trasa: ${st.get(cp.localCandidateId).candidateType}/${st.get(cp.remoteCandidateId).candidateType}`;
+    return out;
+  } catch { return ''; }
+}
+
 let vid = null;                               // {pc, sid, queue}
 let vidN = 0;
+const early = [];                             // kandydaci, którzy wyprzedzili ofertę
 
 function closeVideo() { if (vid) { vid.pc.onicecandidate = vid.pc.ontrack = vid.pc.onconnectionstatechange = null; vid.pc.close(); vid = null; } }
 
@@ -523,7 +724,7 @@ async function sendVideo() {
   const long = Math.max(s.width || 0, s.height || 0) || 1920;
   try {
     me.pc.addTransceiver(cam.track, { direction: 'sendonly', streams: [cam.stream],
-      sendEncodings: [{ maxBitrate: 5e6, scaleResolutionDownBy: Math.max(1, long / 1280) }] });
+      sendEncodings: [{ maxBitrate: 5e6, maxFramerate: 30, scaleResolutionDownBy: Math.max(1, long / 1280) }] });
     await me.pc.setLocalDescription(await me.pc.createOffer());
     if (vid === me) send({ t: 'v-offer', sid: me.sid, sdp: me.pc.localDescription.sdp });
   } catch { if (vid === me) setTimeout(() => { if (vid === me) sendVideo(); }, 1500); }
@@ -537,16 +738,18 @@ function onVideoSignal(m) {
       const v = $('video');
       v.srcObject = e.streams[0] || new MediaStream([e.track]);
       v.play().catch(() => {});
+      arm();
     };
     me.chain = (async () => {
       await me.pc.setRemoteDescription({ type: 'offer', sdp: m.sdp });
+      for (const e of early.splice(0)) if (e.sid === m.sid) await me.pc.addIceCandidate(e.c).catch(() => {});
       await me.pc.setLocalDescription(await me.pc.createAnswer());
       if (vid === me) send({ t: 'v-answer', sid: m.sid, sdp: me.pc.localDescription.sdp });
     })().catch(() => {});
     return;
   }
   const me = vid;
-  if (!me || me.sid !== m.sid) return;
+  if (!me || me.sid !== m.sid) { if (m.t === 'v-ice' && role.r === 'remote') early.push(m); return; }
   me.chain = me.chain.then(async () => {
     if (m.t === 'v-answer') {
       await me.pc.setRemoteDescription({ type: 'answer', sdp: m.sdp });
@@ -559,33 +762,48 @@ function onVideoSignal(m) {
 
 /* ------------------------------------------------------------ zdjęcia */
 
-const photos = [];                            // {id, name, blob, url, thumb, w, h, mine, sent, got}
+const items = [];                             // {id, kind, name, type, size, w, h, dur, thumb, blob, url, mine, want, sent, got}
 let incoming = null, pumping = false, shown = null;
 
 const two = n => String(n).padStart(2, '0');
-function photoName(type) {
+function fileName(type) {
   const d = new Date();
   const base = `Migawka_${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}_${two(d.getHours())}-${two(d.getMinutes())}-${two(d.getSeconds())}`;
-  const n = photos.filter(p => p.name.startsWith(base)).length;
-  return base + (n ? '_' + (n + 1) : '') + (/png/.test(type) ? '.png' : /webp/.test(type) ? '.webp' : '.jpg');
+  const n = items.filter(p => p.name.startsWith(base)).length;
+  const ext = /mp4/.test(type) ? '.mp4' : /^video/.test(type) ? '.webm' : /png/.test(type) ? '.png' : /webp/.test(type) ? '.webp' : '.jpg';
+  return base + (n ? '_' + (n + 1) : '') + ext;
 }
 
-async function addPhoto(blob, mine, meta) {
-  const p = { id: meta ? meta.id : newCode(), name: meta ? meta.name : photoName(blob.type), blob, url: URL.createObjectURL(blob), mine, sent: false, got: false, w: 0, h: 0, thumb: '' };
+function snap(src, w, h) {                    // miniatura
   try {
-    const img = new Image(); img.src = p.url; await img.decode();
-    p.w = img.naturalWidth; p.h = img.naturalHeight;
-    const k = 200 / Math.min(p.w, p.h), c = document.createElement('canvas');
-    c.width = Math.round(p.w * k); c.height = Math.round(p.h * k);
-    c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
-    p.thumb = c.toDataURL('image/jpeg', .8);
-  } catch { p.thumb = p.url; }
-  photos.push(p);
-  if (mine ? settings.saveCam : settings.saveRemote) savePhoto(p);
-  if (mine) pump();
-  renderMain();
-  if ($('gal').open) renderGal();
-  return p;
+    const k = 200 / Math.min(w, h), c = document.createElement('canvas');
+    c.width = Math.round(w * k); c.height = Math.round(h * k);
+    c.getContext('2d').drawImage(src, 0, 0, c.width, c.height);
+    return c.toDataURL('image/jpeg', .8);
+  } catch { return ''; }
+}
+
+async function addMine(blob, kind, extra) {
+  const p = { id: newCode(), kind, name: fileName(blob.type), type: blob.type, size: blob.size, w: 0, h: 0, dur: 0, thumb: '', ...extra,
+    blob, url: URL.createObjectURL(blob), mine: true, want: kind === 'photo' || settings.saveRemote, sent: false, got: false };
+  if (kind === 'photo') {
+    try { const img = new Image(); img.src = p.url; await img.decode(); p.w = img.naturalWidth; p.h = img.naturalHeight; p.thumb = snap(img, p.w, p.h); } catch { /* bez miniatury */ }
+  }
+  items.push(p);
+  if (settings.saveCam) savePhoto(p);
+  announce(p); pump();
+  renderMain(); if ($('gal').open) renderGal();
+}
+
+function announce(p) {
+  const { id, kind, name, type, size, w, h, dur, thumb } = p;
+  send({ t: 'item', i: { id, kind, name, type, size, w, h, dur, thumb } });
+}
+
+function addRemoteItem(i) {
+  if (items.some(p => p.id === i.id)) return;
+  items.push({ ...i, blob: null, url: '', mine: false });
+  renderMain(); if ($('gal').open) renderGal();
 }
 
 function savePhoto(p) {
@@ -595,20 +813,22 @@ function savePhoto(p) {
 }
 
 const CHUNK = 64 * 1024;
+function pack(kind, buf) { const u = new Uint8Array(buf.byteLength + 1); u[0] = kind; u.set(new Uint8Array(buf), 1); return u.buffer; }
+
 async function pump() {
   if (pumping) return;
   pumping = true;
   try {
     for (;;) {
-      const p = photos.find(p => p.mine && !p.sent), c = link.conn;
-      if (!p || !link.ready) break;
+      const p = items.find(p => p.mine && p.want && !p.sent), c = link.conn;
+      if (!p || !link.ready || rec) break;    // w trakcie nagrania nie obciążamy telefonu
       p.sent = true;
-      raw(c, { t: 'photo', id: p.id, name: p.name, type: p.blob.type, size: p.blob.size });
-      for (let o = 0; o < p.blob.size && link.conn === c; o += CHUNK) {
+      raw(c, { t: 'file', id: p.id, size: p.size });
+      for (let o = 0; o < p.size && link.conn === c; o += CHUNK) {
         const buf = await p.blob.slice(o, o + CHUNK).arrayBuffer();
-        while (link.conn === c && c.dataChannel.bufferedAmount > 512 * 1024) await sleep(15);
+        while (link.conn === c && c.dataChannel.bufferedAmount > 512 * 1024) await sleep(10);
         if (link.conn !== c) break;
-        c.dataChannel.send(buf);
+        c.dataChannel.send(pack(1, buf));
       }
     }
   } catch { /* zerwane w trakcie: onReady wyśle jeszcze raz */ }
@@ -616,37 +836,55 @@ async function pump() {
 }
 
 async function onChunk(buf) {
+  const kind = new Uint8Array(buf, 0, 1)[0], body = new Uint8Array(buf, 1);
+  if (kind === 2) return onJpeg(body);
   const m = incoming;
   if (!m) return;
-  m.parts.push(buf); m.have += buf.byteLength;
-  if (m.have < m.size) return progress(m.have / m.size * 100);
+  m.parts.push(body); m.have += body.byteLength;
+  if (m.parts.length > 128) m.parts = [new Blob(m.parts)]; // długie filmy nie zalegają w pamięci
+  if (m.have < m.size) return progress(m.have / m.size * 100, m.id);
   incoming = null; progress(null);
-  const known = photos.some(p => p.id === m.id);
-  if (!known) await addPhoto(new Blob(m.parts, { type: m.type || 'image/jpeg' }), false, m);
   send({ t: 'got', id: m.id });
+  const p = items.find(p => p.id === m.id);
+  if (!p || p.blob) return;
+  p.blob = new Blob(m.parts, { type: p.type }); p.url = URL.createObjectURL(p.blob);
+  if (settings.saveRemote || p.saveNow) { savePhoto(p); if (p.saveNow) toast('Zapisane w folderze Pobrane'); }
+  p.saveNow = p.asked = false;
+  renderMain(); if ($('gal').open) renderGal();
 }
 
-function progress(v) { $('thumb').style.setProperty('--p', v == null ? 0 : Math.max(4, v)); }
+function progress(v, id) {
+  $('thumb').style.setProperty('--p', v == null ? 0 : Math.max(4, v));
+  if ($('gal').open && shown && shown.id === id && !shown.blob) $('galSave').textContent = `Odbieram ${Math.floor(v)}%`;
+}
 
 /* --- galeria --- */
 
+const clock = ms => { const s = Math.floor(ms / 1000); return (s >= 3600 ? Math.floor(s / 3600) + ':' : '') + two(Math.floor(s / 60) % 60) + ':' + two(s % 60); };
 const bytes = n => n > 1e6 ? (n / 1e6).toFixed(1).replace('.', ',') + ' MB' : Math.round(n / 1e3) + ' kB';
 
 function renderGal() {
-  if (!shown) shown = photos[photos.length - 1];
-  $('galImg').src = shown.url;
-  $('galInfo').textContent = `${shown.w} × ${shown.h}, ${bytes(shown.blob.size)}`;
-  $('galStrip').replaceChildren(...photos.map((p, i) => {
+  if (!shown) shown = items[items.length - 1];
+  const p = shown, film = p.kind === 'video', img = $('galImg'), v = $('galVid');
+  const playable = film && p.blob;
+  img.hidden = !!playable; v.hidden = !playable;
+  if (playable) { if (v.src !== p.url) v.src = p.url; } else { v.removeAttribute('src'); v.load(); img.src = p.url && !film ? p.url : p.thumb; }
+  $('galInfo').textContent = [film ? 'Film ' + clock(p.dur) : '', p.w ? `${p.w} × ${p.h}` : '', bytes(p.size)].filter(Boolean).join(', ');
+  $('galStrip').replaceChildren(...items.map((q, i) => {
     const b = document.createElement('button');
-    b.type = 'button'; b.style.backgroundImage = `url(${p.thumb})`;
-    b.setAttribute('aria-label', 'Zdjęcie ' + (i + 1)); b.setAttribute('aria-current', p === shown);
-    b.onclick = () => { shown = p; renderGal(); };
+    b.type = 'button'; b.style.backgroundImage = q.thumb ? `url(${q.thumb})` : '';
+    if (q.kind === 'video') { const t = document.createElement('span'); t.textContent = clock(q.dur); b.append(t); }
+    b.setAttribute('aria-label', (q.kind === 'video' ? 'Film ' : 'Zdjęcie ') + (i + 1)); b.setAttribute('aria-current', q === p);
+    b.onclick = () => { shown = q; renderGal(); };
     return b;
   }));
   const cur = $('galStrip').querySelector('[aria-current=true]');
   if (cur) cur.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-  const file = new File([shown.blob], shown.name, { type: shown.blob.type });
-  $('galShare').hidden = !(navigator.canShare && navigator.canShare({ files: [file] }));
+  const waiting = !p.blob && (p.asked || (incoming && incoming.id === p.id));
+  $('galSave').textContent = p.blob ? 'Zapisz' : waiting ? 'Odbieram…' : `Pobierz na to urządzenie (${bytes(p.size)})`;
+  $('galSave').disabled = !!waiting || (!p.blob && !link.ready);
+  const file = p.blob && new File([p.blob], p.name, { type: p.type });
+  $('galShare').hidden = !(file && navigator.canShare && navigator.canShare({ files: [file] }));
 }
 
 /* ------------------------------------------------------------ ekran główny */
@@ -664,7 +902,12 @@ function renderMain() {
   const isCam = role.r === 'cam', s = camState || {}, on = link.ready;
   const v = $('video');
   const other = bothSame() ? 'drugie urządzenie' : otherKind;
-  $('who').textContent = !on ? 'Brak połączenia' : isCam ? `Aparat. Steruje ${other}` : `Pilot. Zdjęcia robi ${other}`;
+  const film = settings.mode === 'video', running = isCam ? (rec && { t0: rec.t0 }) : recState;
+  $('who').textContent = !on ? 'Brak połączenia' : isCam ? `Aparat. Steruje ${other}` : `Pilot. ${film ? 'Nagrywa' : 'Zdjęcia robi'} ${other}`;
+  $('spec').textContent = on && film && s.film && s.fps ? `${s.res}, ${s.fps} kl./s` + (+settings.fps === 60 && s.fps < 45 ? '. Ten aparat nie daje tu 60.' : '') : '';
+  $('recTime').hidden = !running; if (running) $('recTime').textContent = clock(Date.now() - running.t0);
+  document.body.classList.toggle('film', film); document.body.classList.toggle('recording', !!running);
+  document.querySelectorAll('#mode input, #fps input, #timer input').forEach(i => { i.disabled = !!running || busy; });
   v.classList.toggle('mirror', isCam && cam.facing === 'user');
   v.classList.toggle('stale', !on);
 
@@ -673,24 +916,28 @@ function renderMain() {
   else if (s.err) { text = isCam ? s.err : `Aparat nie działa (${other}): ${s.err}`; btn = 'Spróbuj ponownie'; act = () => isCam ? openCamera() : send({ t: 'cmd', c: 'retry' }); }
   else if (isCam && !cam.track) text = 'Uruchamiam aparat. Jeśli pojawi się pytanie, zezwól na dostęp.';
   else if (!isCam && !s.live) text = `Czekam na obraz. Jeśli ${other} pyta o aparat, zezwól na dostęp.`;
-  else if (!isCam && !v.videoWidth) text = 'Łączę obraz…';
+  else if (!isCam && !hasPicture()) text = 'Łączę obraz…';
+  const slow = on && !isCam && text && !s.err && Date.now() - watch.at > 6000;
+  $('msgInfo').hidden = !slow; if (slow) $('msgInfo').textContent = state();
   $('msg').hidden = !text; $('msgText').textContent = text;
   $('msgBtn').hidden = !btn; $('msgBtn').textContent = btn; $('msgBtn').onclick = act;
 
   const ready = on && !!s.live && !s.err;
   $('shutter').disabled = !ready || busy;
   $('shutter').classList.toggle('busy', busy);
-  $('flip').disabled = !on || busy; $('swap').disabled = !on || busy;
+  $('flip').disabled = !on || busy || !!running; $('swap').disabled = !on || busy || !!running;
+  if ($('count').hidden) $('shutter').setAttribute('aria-label', running ? 'Zatrzymaj nagrywanie' : film ? 'Nagraj film' : 'Zrób zdjęcie');
   $('torch').hidden = s.torch == null; $('torch').setAttribute('aria-pressed', !!s.torch); $('torch').disabled = !ready;
 
   $('zoomBox').hidden = !(ready && s.zoom);
   if (s.zoom && !zoomHeld) $('zoom').value = Math.log(s.zoom.v / s.zoom.min) / Math.log(s.zoom.max / s.zoom.min);
   if (s.zoom) zoomText(s.zoom.v);
 
-  const last = photos[photos.length - 1];
-  $('thumb').style.backgroundImage = last ? `url(${last.thumb})` : '';
-  $('thumb').disabled = !last; $('thumbN').textContent = photos.length;
+  const last = items[items.length - 1];
+  $('thumb').style.backgroundImage = last && last.thumb ? `url(${last.thumb})` : '';
+  $('thumb').disabled = !last; $('thumbN').textContent = items.length;
 }
+setInterval(() => { const r = rec || recState; if (r) $('recTime').textContent = clock(Date.now() - r.t0); }, 500);
 
 let zoomHeld = false;
 function zoomText(v) {
@@ -701,7 +948,7 @@ function zoomText(v) {
 function showCount(n, of) {
   $('count').hidden = !n; $('count').textContent = n || '';
   $('ringFill').style.strokeDasharray = n ? `${(of - n + 1) / of * 100} 100` : '0 100';
-  $('shutter').setAttribute('aria-label', n ? 'Przerwij odliczanie' : 'Zrób zdjęcie');
+  if (n) $('shutter').setAttribute('aria-label', 'Przerwij odliczanie'); else renderMain();
 }
 
 function blink() { const b = $('blink'); b.classList.remove('on'); void b.offsetWidth; b.classList.add('on'); }
@@ -743,13 +990,18 @@ document.querySelectorAll('[data-role]').forEach(b => b.addEventListener('click'
 document.querySelectorAll('[data-act]').forEach(b => b.addEventListener('click', () => {
   if (b.dataset.act === 'unpair') unpair();
   if (b.dataset.act === 'showcode') { forceCode = true; showIdle(); }
-  if (b.dataset.act === 'settings') { renderSettings(); $('set').showModal(); }
+  if (b.dataset.act === 'settings') {
+    renderSettings(); $('stateInfo').textContent = 'Stan: ' + state(); $('set').showModal();
+    route().then(t => { $('stateInfo').textContent += t; });
+  }
 }));
 document.querySelectorAll('[data-close]').forEach(b => b.addEventListener('click', () => b.closest('dialog').close()));
 $('set').addEventListener('click', e => { if (e.target === $('set')) $('set').close(); });
 
 document.querySelectorAll('[data-set]').forEach(i => i.addEventListener('change', () => changeSetting(i.dataset.set, i.checked)));
 document.querySelectorAll('#timer input').forEach(i => i.addEventListener('change', () => changeSetting('timer', +i.value)));
+document.querySelectorAll('#mode input').forEach(i => i.addEventListener('change', () => changeSetting('mode', i.value)));
+document.querySelectorAll('#fps input').forEach(i => i.addEventListener('change', () => changeSetting('fps', +i.value)));
 
 const order = (c, v) => { if (role.r === 'cam') command(c, v); else send({ t: 'cmd', c, v }); };
 $('shutter').addEventListener('click', () => { if (navigator.vibrate) navigator.vibrate(20); order('shoot'); });
@@ -766,9 +1018,14 @@ $('zoom').addEventListener('change', () => { setTimeout(() => { zoomHeld = false
 $('video').addEventListener('resize', renderMain);
 $('video').addEventListener('loadedmetadata', renderMain);
 
-$('thumb').addEventListener('click', () => { shown = photos[photos.length - 1]; renderGal(); $('gal').showModal(); });
-$('galSave').addEventListener('click', () => { savePhoto(shown); toast('Zapisane w folderze Pobrane'); });
-$('galShare').addEventListener('click', () => navigator.share({ files: [new File([shown.blob], shown.name, { type: shown.blob.type })] }).catch(() => {}));
+$('thumb').addEventListener('click', () => { shown = items[items.length - 1]; renderGal(); $('gal').showModal(); });
+$('galSave').addEventListener('click', () => {
+  if (shown.blob) { savePhoto(shown); toast('Zapisane w folderze Pobrane'); return; }
+  if (!send({ t: 'want', id: shown.id })) return;
+  shown.asked = shown.saveNow = true; renderGal();
+});
+$('gal').addEventListener('close', () => $('galVid').pause());
+$('galShare').addEventListener('click', () => navigator.share({ files: [new File([shown.blob], shown.name, { type: shown.type })] }).catch(() => {}));
 
 /* ------------------------------------------------------------ start */
 

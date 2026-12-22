@@ -12,7 +12,7 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="icon-192.png">
-<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="style.css?v=2">
 </head>
 <body data-view="start">
 
@@ -70,12 +70,18 @@
 <main class="view" id="v-main">
   <section class="stage" id="stage">
     <video id="video" autoplay playsinline muted></video>
+    <canvas id="frames" hidden></canvas>
     <div class="topbar">
-      <p class="who" id="who"></p>
+      <div class="chips">
+        <p class="who" id="who"></p>
+        <p class="who rec" id="recTime" role="timer" hidden></p>
+        <p class="who spec" id="spec"></p>
+      </div>
       <button class="ico" type="button" data-act="settings" aria-label="Ustawienia"><svg viewBox="0 0 24 24"><use href="#i-set"/></svg></button>
     </div>
     <div class="msg" id="msg" aria-live="polite" hidden>
       <p id="msgText"></p>
+      <p class="tiny" id="msgInfo" hidden></p>
       <button class="btn solid" type="button" id="msgBtn" hidden></button>
     </div>
     <div class="count" id="count" aria-live="assertive" hidden></div>
@@ -88,7 +94,19 @@
   </section>
 
   <section class="panel plate" aria-label="Sterowanie">
-    <fieldset class="timer" id="timer">
+    <div class="modes">
+      <fieldset class="seg" id="mode">
+        <legend class="sr">Tryb</legend>
+        <label><input type="radio" name="m" value="photo" checked><span>Zdjęcie</span></label>
+        <label><input type="radio" name="m" value="video"><span>Film</span></label>
+      </fieldset>
+      <fieldset class="seg" id="fps">
+        <legend class="sr">Klatki na sekundę</legend>
+        <label><input type="radio" name="f" value="30" checked><span>30 kl./s</span></label>
+        <label><input type="radio" name="f" value="60"><span>60 kl./s</span></label>
+      </fieldset>
+    </div>
+    <fieldset class="seg timer" id="timer">
       <legend class="sr">Samowyzwalacz</legend>
       <label><input type="radio" name="t" value="0" checked><span>Od razu</span></label>
       <label><input type="radio" name="t" value="3"><span>3 s</span></label>
@@ -101,7 +119,7 @@
     </button>
 
     <div class="side side-l">
-      <button class="thumb" id="thumb" type="button" aria-label="Zdjęcia"><span id="thumbN">0</span></button>
+      <button class="thumb" id="thumb" type="button" aria-label="Zdjęcia i filmy"><span id="thumbN">0</span></button>
       <button class="tool" id="torch" type="button" aria-pressed="false" hidden><svg viewBox="0 0 24 24"><use href="#i-torch"/></svg><span>Lampka</span></button>
     </div>
     <div class="side side-r">
@@ -112,12 +130,12 @@
 </main>
 
 <!-- Zdjęcia -->
-<dialog class="gal" id="gal" aria-label="Zdjęcia">
+<dialog class="gal" id="gal" aria-label="Zdjęcia i filmy">
   <div class="gal-top">
     <p id="galInfo"></p>
     <button class="ico" type="button" data-close aria-label="Zamknij"><svg viewBox="0 0 24 24"><use href="#i-x"/></svg></button>
   </div>
-  <div class="gal-pic"><img id="galImg" alt=""></div>
+  <div class="gal-pic"><img id="galImg" alt=""><video id="galVid" controls playsinline hidden></video></div>
   <div class="gal-strip" id="galStrip"></div>
   <div class="gal-act">
     <button class="btn solid" type="button" id="galSave">Zapisz</button>
@@ -132,11 +150,13 @@
     <button class="ico dark" type="button" data-close aria-label="Zamknij"><svg viewBox="0 0 24 24"><use href="#i-x"/></svg></button>
   </div>
   <p class="note">Działają od razu na obu urządzeniach.</p>
-  <label class="opt"><input type="checkbox" data-set="saveCam"><span><b>Zapisuj zdjęcia w aparacie</b><small>Na urządzeniu, które robi zdjęcie, w folderze Pobrane</small></span></label>
-  <label class="opt"><input type="checkbox" data-set="saveRemote"><span><b>Zapisuj zdjęcia w pilocie</b><small>Na urządzeniu, którym sterujesz</small></span></label>
-  <label class="opt"><input type="checkbox" data-set="full"><span><b>Pełna rozdzielczość</b><small>Wyłącz, jeśli zdjęcie robi się zbyt długo. Zapisze się wtedy klatka z podglądu.</small></span></label>
-  <label class="opt"><input type="checkbox" data-set="sound"><span><b>Dźwięki w aparacie</b><small>Odliczanie i trzask migawki</small></span></label>
+  <label class="opt"><input type="checkbox" data-set="saveCam"><span><b>Zapisuj w aparacie</b><small>Na urządzeniu, które robi zdjęcia i filmy, w folderze Pobrane</small></span></label>
+  <label class="opt"><input type="checkbox" data-set="saveRemote"><span><b>Zapisuj też w pilocie</b><small>Na urządzeniu, którym sterujesz. Filmy przesyłają się wtedy od razu po nagraniu.</small></span></label>
+  <label class="opt"><input type="checkbox" data-set="full"><span><b>Pełna rozdzielczość zdjęć</b><small>Wyłącz, jeśli zdjęcie robi się zbyt długo. Zapisze się wtedy klatka z podglądu.</small></span></label>
+  <label class="opt"><input type="checkbox" data-set="mic"><span><b>Nagrywaj dźwięk w filmach</b><small>Aparat zapyta o zgodę na mikrofon</small></span></label>
+  <label class="opt"><input type="checkbox" data-set="sound"><span><b>Sygnały w aparacie</b><small>Odliczanie, trzask migawki, start filmu</small></span></label>
   <button class="btn" type="button" data-act="unpair">Rozłącz i sparuj od nowa</button>
+  <p class="tiny" id="stateInfo"></p>
 </dialog>
 
 <div class="toast" id="toast" role="status" hidden></div>
@@ -155,6 +175,6 @@
 
 <script src="lib/peerjs.min.js"></script>
 <script src="lib/qrcode.js"></script>
-<script src="app.js"></script>
+<script src="app.js?v=2"></script>
 </body>
 </html>
