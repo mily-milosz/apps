@@ -3,6 +3,8 @@
  * Jak to działa:
  *  1. Dwa urządzenia dzielą jeden tajny kod (QR). Z kodu liczone są ich adresy
  *     na publicznym serwerze PeerJS, który służy tylko do odnalezienia się.
+ *     Gdy połączenie bezpośrednie się nie udaje, relay.js przenosi te same wiadomości
+ *     przez publiczne serwery MQTT, zaszyfrowane kluczem z kodu (AES-GCM).
  *  2. Dalej wszystko idzie bezpośrednio między urządzeniami (WebRTC, szyfrowane):
  *     polecenia i pliki kanałem danych, podgląd osobnym połączeniem wideo.
  *     Gdy wideo nie rusza, podgląd idzie kanałem danych jako kolejne zdjęcia JPEG.
@@ -11,8 +13,8 @@
 (() => {
 'use strict';
 
-const V = 3;                                  // wersja protokołu; oba urządzenia muszą mieć tę samą
-const BUILD = 4;                              // numer wydania, tylko do opisu stanu
+const V = 5;                                  // wersja protokołu; oba urządzenia muszą mieć tę samą
+const BUILD = 5;                              // numer wydania, tylko do opisu stanu
 const $ = id => document.getElementById(id);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const withTimeout = (p, ms) => Promise.race([p, sleep(ms).then(() => { throw new Error('timeout'); })]);
@@ -112,6 +114,7 @@ function sleepTab() {
   document.querySelectorAll('dialog[open]').forEach(d => d.close());
   frames(false); countdownStop(); closeVideo(); closeCamera();
   if (link.peer) { try { link.peer.destroy(); } catch { /* */ } link.peer = null; }
+  relayStop();
   show('dormant');
 }
 
@@ -127,10 +130,21 @@ const SLOTS = 4;
 const link = { gen: 0, peer: null, conn: null, tries: new Map(), ready: false, seen: 0, ids: null, restartT: 0, since: 0, slot: 0, server: false, rounds: 0, answered: false, waitFrom: Date.now() };
 
 async function derive(code) {
-  const h = async s => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode('migawka3:' + s + ':' + code)))]
-    .map(b => b.toString(16).padStart(2, '0')).join('').slice(0, 32);
-  const [base, pa, pb] = await Promise.all(['id', 'proof-a', 'proof-b'].map(h));
-  return { base: 'migawka-' + base, myProof: pair.side === 'a' ? pa : pb, otherProof: pair.side === 'a' ? pb : pa };
+  const te = new TextEncoder(), sub = crypto.subtle;
+  let m = store.get('master', null);
+  if (!m || m.code !== code) {                // raz na kod; celowo wolne, żeby kodu nie dało się zgadywać hurtem
+    const k = await sub.importKey('raw', te.encode(code), 'PBKDF2', false, ['deriveBits']);
+    const bits = await sub.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: te.encode('migawka5'), iterations: 300000 }, k, 256);
+    m = { code, bits: [...new Uint8Array(bits)] };
+    store.set('master', m);
+  }
+  const hk = await sub.importKey('raw', new Uint8Array(m.bits), 'HKDF', false, ['deriveBits']);
+  const get = async (info, n) => new Uint8Array(await sub.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0), info: te.encode(info) }, hk, n * 8));
+  const hex = u => [...u].map(b => b.toString(16).padStart(2, '0')).join('');
+  const [id, topic, pa, pb, key] = await Promise.all([get('id', 16), get('topic', 16), get('proof-a', 16), get('proof-b', 16), get('key', 32)]);
+  const a = pair.side === 'a';
+  return { base: 'migawka-' + hex(id), topic: 'migawka/' + hex(topic), myProof: hex(a ? pa : pb), otherProof: hex(a ? pb : pa),
+    key: await sub.importKey('raw', key, 'AES-GCM', false, ['encrypt', 'decrypt']) };
 }
 
 async function startLink() {
@@ -143,6 +157,7 @@ async function startLink() {
   const ids = await derive(pair.code);
   if (gen !== link.gen) return;
   link.ids = ids;
+  relayStart(ids);
   if (!navigator.onLine) net('To urządzenie nie ma internetu. Włącz Wi-Fi albo dane komórkowe.', true);
 
   const me = pair.side === 'a' ? `${ids.base}-${link.slot}` : `${ids.base}-b-${newCode()}`;
@@ -153,8 +168,7 @@ async function startLink() {
   peer.on('open', () => {
     if (!live()) return;
     link.server = true;
-    if (link.ready) return;
-    waitingText();
+    if (!link.ready) waitingText();
     if (pair.side === 'b') dialAll(gen);
   });
   peer.on('connection', c => { if (live() && pair.side === 'a') bind(c, gen); else c.close(); });
@@ -227,7 +241,11 @@ function restartLink(ms) {
 }
 
 function dialAll(gen) {
-  if (gen !== link.gen || link.ready || !link.peer || link.peer.disconnected || link.peer.destroyed) return;
+  if (gen !== link.gen || (link.ready && !link.conn.relay) || !link.peer || link.peer.disconnected || link.peer.destroyed) return;
+  clearTimeout(link.dialT);
+  // połączeni przez internet: co jakiś czas próbujemy przejść na bezpośrednie, ale nie w trakcie nagrania
+  link.dialT = setTimeout(() => dialAll(gen), link.ready ? 25000 : 4000);
+  if (rec || recState || counting || busy) return;
   link.rounds++;
   const busyIds = new Set([...link.tries.keys()].map(c => c.peer));
   for (let i = 0; i < SLOTS; i++) {
@@ -236,7 +254,6 @@ function dialAll(gen) {
     const c = link.peer.connect(id, { serialization: 'raw', reliable: true });
     if (c) bind(c, gen);
   }
-  clearTimeout(link.dialT); link.dialT = setTimeout(() => dialAll(gen), 4000);
 }
 
 function bind(c, gen) {
@@ -249,8 +266,10 @@ function bind(c, gen) {
   setTimeout(() => { if (waiting() && !answered()) drop(); }, 3500);  // nikt nie odebrał, dzwonimy jeszcze raz
   setTimeout(() => {
     if (!waiting()) return;
-    if (!authed && !link.ready) link.answered = true; // odebrał, a mimo to nie ma połączenia
-    drop();
+    if (!authed) {                            // odebrał, a mimo to nie ma połączenia
+      link.answered = true;
+      explain(c.peerConnection).then(t => { link.why = t; }).finally(drop);
+    } else drop();
   }, 15000);
   const hello = () => raw(c, { t: 'hello', v: V, page, proof: link.ids.myProof, kind: myKind, role, settings });
   c.on('open', () => { if (live()) hello(); });
@@ -266,7 +285,7 @@ function bind(c, gen) {
       setTimeout(() => c.close(), 300);
       return;
     }
-    if (link.ready && link.conn && link.conn !== c && Date.now() - link.seen < 3000 && m.page === link.otherPage) { link.tries.delete(c); return c.close(); } // drugi raz to samo
+    if (link.ready && link.conn && !link.conn.relay && link.conn !== c && Date.now() - link.seen < 3000 && m.page === link.otherPage) { link.tries.delete(c); return c.close(); } // drugi raz to samo
     authed = true; link.otherPage = m.page;
     const old = link.conn;
     link.conn = c; link.tries.delete(c); link.seen = Date.now();
@@ -284,15 +303,39 @@ function bind(c, gen) {
   c.on('error', gone);
 }
 
+// co wiadomo o nieudanym połączeniu: rodzaje adresów po obu stronach i stan prób
+async function explain(pc) {
+  try {
+    const kind = a => !a ? 'ukryty' : /\.local$/.test(a) ? 'nazwa' : /:/.test(a) ? 'ip6' : /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(a) ? 'lan' : 'pub';
+    const st = await withTimeout(pc.getStats(), 1500), mine = new Set(), theirs = new Set(), pairs = {};
+    st.forEach(x => {
+      if (x.type === 'local-candidate') mine.add(kind(x.address));
+      if (x.type === 'remote-candidate') theirs.add(kind(x.address));
+      if (x.type === 'candidate-pair') pairs[x.state] = (pairs[x.state] || 0) + 1;
+    });
+    return `ja ${[...mine].join('+') || '-'}, on ${[...theirs].join('+') || '-'}, pary ${Object.entries(pairs).map(([k, n]) => k + ' ' + n).join(' ') || '-'}`;
+  } catch { return '?'; }
+}
+
+let lan = '?';                                // zgoda Chrome na sieć lokalną
+async function checkLan() {
+  for (const name of ['local-network', 'local-network-access']) {
+    try { lan = (await navigator.permissions.query({ name })).state; return; } catch { /* starsza przeglądarka */ }
+  }
+  lan = 'brak';
+}
+
 function raw(c, obj) { try { c.dataChannel.send(JSON.stringify(obj)); return true; } catch { return false; } }
 const send = obj => link.ready && raw(link.conn, obj);
 
 function onReady(m) {
-  link.ready = true; forceCode = false; link.answered = false; link.rounds = 0;
+  link.ready = true; link.readyAt = Date.now(); forceCode = false; link.answered = false; link.rounds = 0;
   incoming = null;
   if (!pair.paired) { pair.paired = true; store.set('pair', pair); }
   otherKind = m.kind === 'tablet' ? 'tablet' : 'telefon'; store.set('otherKind', otherKind);
   net('');
+  store.set('viaRelay', !!link.conn.relay);
+  if (!link.conn.relay) items.forEach(p => { if (p.mine && p.kind === 'photo' && !p.got) p.want = true; });
   if ($('joinCode').value) $('joinCode').value = '';
 
   // nowszy wybór wygrywa; przy remisie decyduje strona "a"
@@ -329,17 +372,16 @@ setInterval(() => {
     if (link.peer && !link.tries.size && !link.restartT && Date.now() - link.since > 40000) startLink(); // odśwież gniazdo po długim czekaniu
     waitInfo();
   }
+  relayTick();
 }, 2000);
 
 // po kilkunastu sekundach mówimy, co konkretnie nie działa
 function waitInfo() {
   const s = Math.round((Date.now() - link.waitFrom) / 1000);
-  const text = s < 14 ? '' : `wersja ${BUILD}, adres: ${reach}, ${pair.side === 'a' ? 'czeka' : 'dzwoni'}, serwer: ${link.server ? 'jest' : 'brak'}, próby: ${link.rounds}, odpowiedź: ${link.answered ? 'jest' : 'brak'}`;
+  const text = s < 14 ? '' : `wersja ${BUILD}, adres: ${reach}, ${pair.side === 'a' ? 'czeka' : 'dzwoni'}, serwer: ${link.server ? 'jest' : 'brak'}, próby: ${link.rounds}, odpowiedź: ${link.answered ? 'jest' : 'brak'}, pośrednicy: ${relayCount()}, sieć lokalna: ${lan}${link.why ? ', ' + link.why : ''}`;
   document.querySelectorAll('[data-info]').forEach(e => { e.textContent = text; });
   if (s < 14 || !link.server) return;
-  if (link.answered) net(reach === 'lokalny'
-    ? 'Drugie urządzenie odpowiada, ale nie da się z nim połączyć. Prawdopodobnie jego przeglądarka ukrywa adres w sieci. Otwórz na nim Migawkę w Chrome.'
-    : 'Drugie urządzenie odpowiada, ale nie da się z nim połączyć.', true);
+  if (link.answered) net('Drugie urządzenie odpowiada, ale nie udaje się połączyć ani bezpośrednio, ani przez internet. Odśwież stronę na obu.', true);
   else if (pair.side === 'b') net('Drugie urządzenie nie odpowiada. Otwórz na nim Migawkę albo odśwież tam stronę. Jeśli to nie pomoże, sparuj od nowa.');
 }
 
@@ -366,6 +408,88 @@ async function keepAwake() {
   try { if (!wake || wake.released) wake = await navigator.wakeLock.request('screen'); } catch { /* oszczędzanie baterii */ }
 }
 
+/* ------------------------------------------------------------ droga zapasowa przez internet */
+
+const relay = { ids: null, cl: [], seen: new Set(), seq: 0, chain: Promise.resolve(), queued: 0, from: 0 };
+
+function relayStart(ids) {
+  if (relay.ids && relay.ids.topic === ids.topic) return;
+  relayStop();
+  relay.ids = ids;
+  relay.from = Date.now() + (store.get('viaRelay', false) ? 0 : 4000); // zwykle nie jest potrzebna
+  if (relay.from <= Date.now()) relayTick();
+}
+function relayStop() { relay.cl.forEach(c => c.stop()); relay.cl = []; relay.ids = null; relay.seen.clear(); }
+const relayCount = () => relay.cl.filter(c => c.up).length + '/' + relay.cl.length;
+
+function relayTick() {
+  if (!relay.ids || dormant || Date.now() < relay.from) return;
+  if (link.ready && !link.conn.relay) {       // bezpośrednio jest dobrze: pośrednicy niepotrzebni
+    if (relay.cl.length && Date.now() - link.readyAt > 20000) { relay.cl.forEach(c => c.stop()); relay.cl = []; }
+    return;
+  }
+  if (!relay.cl.length) {
+    const inT = relay.ids.topic + '/' + (pair.side === 'a' ? 'b' : 'a');
+    relay.cl = MigawkaRelay.servers().map(s => new MigawkaRelay.Client(s, inT, onRelay, () => { if (!link.ready) relayHello(true); }));
+  }
+  if (!link.ready) relayHello(true);
+}
+
+function relayHello(need, only) {
+  const m = { t: 'hello', v: V, page, need, proof: link.ids.myProof, kind: myKind, role, settings };
+  relayPut('*'.repeat(CODE_LEN), JSON.stringify(m), only ? [only] : relay.cl);
+}
+
+// koperta: od kogo, do kogo, numer, rodzaj, treść — w całości zaszyfrowana
+function relayPut(to, data, clients) {
+  const ids = relay.ids; if (!ids) return;
+  const isText = typeof data === 'string', body = isText ? new TextEncoder().encode(data) : new Uint8Array(data);
+  const u = new Uint8Array(25 + body.length), te = new TextEncoder();
+  u.set(te.encode(page), 0); u.set(te.encode(to), 10); new DataView(u.buffer).setUint32(20, ++relay.seq); u[24] = isText ? 1 : 0; u.set(body, 25);
+  relay.queued += u.length;
+  relay.chain = relay.chain.then(async () => {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const enc = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, ids.key, u));
+    const out = new Uint8Array(12 + enc.length); out.set(iv); out.set(enc, 12);
+    clients.forEach(c => c.publish(ids.topic + '/' + pair.side, out));
+  }).catch(() => {}).finally(() => { relay.queued -= u.length; });
+}
+
+let relayIn = Promise.resolve();
+function onRelay(client, bytes) { relayIn = relayIn.then(() => relayOpen(client, bytes)).catch(() => {}); }
+
+async function relayOpen(client, bytes) {
+  const ids = relay.ids; if (!ids || dormant || bytes.length < 53) return;
+  let u; try { u = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bytes.slice(0, 12) }, ids.key, bytes.slice(12))); } catch { return; } // cudze albo uszkodzone
+  if (ids !== relay.ids) return;
+  const td = new TextDecoder(), from = td.decode(u.slice(0, 10)), to = td.decode(u.slice(10, 20)), n = new DataView(u.buffer).getUint32(20);
+  const tag = from + n;
+  if (from === page || relay.seen.has(tag)) return;
+  relay.seen.add(tag); if (relay.seen.size > 4000) relay.seen = new Set([...relay.seen].slice(-1500));
+  const data = u[24] ? td.decode(u.subarray(25)) : u.slice(25).buffer;
+  const cur = link.ready && link.conn.relay && link.conn.page === from;
+
+  if (to !== page) {                          // powitanie
+    let m; try { m = JSON.parse(data); } catch { return; }
+    if (m.t !== 'hello' || m.proof !== link.ids.otherProof || m.v !== V) return;
+    if (link.ready && !link.conn.relay) return;
+    if (cur) { if (m.need && Date.now() - link.conn.helloAt > 1000) { link.conn.helloAt = Date.now(); relayHello(false, client); } return; }
+    const c = link.conn = {
+      relay: client, page: from, peer: 'relay', helloAt: Date.now(), peerConnection: null,
+      dataChannel: { get bufferedAmount() { return relay.queued + client.buffered(); }, send(d) { relayPut(from, d, [client]); } },
+      close() {},
+    };
+    link.otherPage = from; link.seen = Date.now();
+    client.ondown = () => { if (link.conn === c) lost(); };
+    relayHello(false, client);
+    onReady(m);
+    return;
+  }
+  if (!cur) return;
+  link.seen = Date.now();
+  onData(data);
+}
+
 /* ------------------------------------------------------------ wiadomości */
 
 function onData(d) {
@@ -385,6 +509,8 @@ function onData(d) {
     case 'file': incoming = { ...m, parts: [], have: 0 }; progress(0); break;
     case 'want': { const p = items.find(p => p.id === m.id && p.mine); if (p) { p.want = true; p.sent = p.got = false; pump(); } break; }
     case 'got': { const p = items.find(p => p.id === m.id); if (p) p.got = true; break; }
+    case 'fa': framesOut = Math.max(0, framesOut - 1); break;
+    case 'ack': if (tx && tx.id === m.id) { tx.acked = Math.max(tx.acked, m.have); tx.at = Date.now(); if (tx.wake) tx.wake(); } break;
     case 'frames': if (role.r === 'cam') frames(m.on); break;
     case 'v-offer': case 'v-answer': case 'v-ice': onVideoSignal(m); break;
   }
@@ -740,25 +866,27 @@ setInterval(() => {
   if (!v.requestVideoFrameCallback && v.currentTime !== lastTime && v.videoWidth) { lastTime = v.currentTime; onFrame(); }
   if (!camState || !camState.live) { watch.at = Date.now(); return; }
   const quiet = Date.now() - watch.at;
-  if (quiet > 3500 && !watch.jpg) { watch.jpg = true; watch.webrtc = false; send({ t: 'frames', on: true }); renderMain(); }
+  if (quiet > (link.conn.relay ? 900 : 3500) && !watch.jpg) { watch.jpg = true; watch.webrtc = false; send({ t: 'frames', on: true }); renderMain(); }
   else if (quiet < 1500 && watch.jpg) { watch.jpg = false; watch.jpgAt = 0; $('frames').hidden = true; send({ t: 'frames', on: false }); renderMain(); }
   else if (quiet > 3500 && Date.now() - watch.jpgAt > 6000) send({ t: 'frames', on: true });
   if (quiet > 6000) renderMain();
 }, 1000);
 
-let framing = 0;
+let framing = 0, framesOut = 0;
 async function frames(on) {
   if (!on) { framing = 0; return; }
   if (framing) return;
+  framesOut = 0; let sentAt = 0;
   const run = framing = Date.now(), c = document.createElement('canvas'), v = $('video');
   while (framing === run && link.ready && role.r === 'cam') {
-    const dc = link.conn.dataChannel;
-    if (v.videoWidth && !pumping && dc.bufferedAmount < 96 * 1024) {
-      const k = Math.min(1, 720 / Math.max(v.videoWidth, v.videoHeight));
+    const dc = link.conn.dataChannel, relay = link.conn.relay;
+    if (Date.now() - sentAt > 2500) framesOut = 0;             // zgubione potwierdzenia
+    if (v.videoWidth && (relay ? framesOut < 3 : !pumping) && dc.bufferedAmount < 96 * 1024) {
+      const k = Math.min(1, (relay ? 480 : 720) / Math.max(v.videoWidth, v.videoHeight));
       c.width = Math.round(v.videoWidth * k); c.height = Math.round(v.videoHeight * k);
       c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
-      const b = await new Promise(ok => c.toBlob(ok, 'image/jpeg', .6));
-      if (b && framing === run && link.ready) try { dc.send(pack(2, await b.arrayBuffer())); } catch { /* zaraz spróbuje znowu */ }
+      const b = await new Promise(ok => c.toBlob(ok, 'image/jpeg', relay ? .5 : .6));
+      if (b && framing === run && link.ready) try { dc.send(pack(2, await b.arrayBuffer())); framesOut++; sentAt = Date.now(); } catch { /* zaraz spróbuje znowu */ }
     }
     await sleep(80);
   }
@@ -766,6 +894,7 @@ async function frames(on) {
 }
 
 async function onJpeg(bytes) {
+  if (link.conn && link.conn.relay) send({ t: 'fa' });
   if (role.r !== 'remote' || !watch.jpg) return;
   try {
     const bmp = await createImageBitmap(new Blob([bytes], { type: 'image/jpeg' })), c = $('frames');
@@ -783,9 +912,10 @@ const hasPicture = () => watch.webrtc || (watch.jpg && watch.jpgAt > 0);
 // krótki opis stanu — do ustawień i na ekran, gdy obrazu długo nie ma
 function state() {
   const s = camState || {};
-  return `wersja ${BUILD}, aparat: ${s.err ? 'błąd' : s.live ? `działa ${s.res || ''} ${s.fps || ''}`.trim() : 'nie działa'}, wideo: ${vid ? vid.pc.connectionState + '/' + vid.pc.iceConnectionState : 'brak'}, podgląd: ${role.r === 'cam' ? (framing ? 'zapasowy' : 'zwykły') : watch.webrtc ? 'zwykły' : watch.jpgAt ? 'zapasowy' : 'brak'}`;
+  return `wersja ${BUILD}, aparat: ${s.err ? 'błąd' : s.live ? `działa ${s.res || ''} ${s.fps || ''}`.trim() : 'nie działa'}, wideo: ${vid ? vid.pc.connectionState + '/' + vid.pc.iceConnectionState : 'brak'}, sieć lokalna: ${lan}, podgląd: ${role.r === 'cam' ? (framing ? 'zapasowy' : 'zwykły') : watch.webrtc ? 'zwykły' : watch.jpgAt ? 'zapasowy' : 'brak'}`;
 }
 async function route() {
+  if (link.conn && link.conn.relay) return `, trasa: internet (${link.conn.relay.host})${link.why ? ', bezpośrednio: ' + link.why : ''}`;
   try {
     const st = await link.conn.peerConnection.getStats(); let pairId = null, out = '';
     st.forEach(x => { if (x.type === 'transport' && x.selectedCandidatePairId) pairId = x.selectedCandidatePairId; });
@@ -808,7 +938,7 @@ function newVideo(sid) {
   pc.onicecandidate = e => { if (e.candidate) send({ t: 'v-ice', sid, c: e.candidate.toJSON() }); };
   pc.onconnectionstatechange = () => {
     if (vid !== me) return;
-    if (pc.connectionState === 'failed' && role.r === 'cam') setTimeout(() => { if (vid === me) sendVideo(); }, 800);
+    if (pc.connectionState === 'failed' && role.r === 'cam') setTimeout(() => { if (vid === me) sendVideo(); }, link.conn && link.conn.relay ? 30000 : 800);
     renderMain();
   };
   return me;
@@ -871,9 +1001,9 @@ function fileName(type) {
   return base + (n ? '_' + (n + 1) : '') + ext;
 }
 
-function snap(src, w, h) {                    // miniatura
+function snap(src, w, h, side = 200) {        // miniatura
   try {
-    const k = 200 / Math.min(w, h), c = document.createElement('canvas');
+    const k = Math.min(1, side / Math.min(w, h)), c = document.createElement('canvas');
     c.width = Math.round(w * k); c.height = Math.round(h * k);
     c.getContext('2d').drawImage(src, 0, 0, c.width, c.height);
     return c.toDataURL('image/jpeg', .8);
@@ -882,9 +1012,9 @@ function snap(src, w, h) {                    // miniatura
 
 async function addMine(blob, kind, extra) {
   const p = { id: newCode(), kind, name: fileName(blob.type), type: blob.type, size: blob.size, w: 0, h: 0, dur: 0, thumb: '', ...extra,
-    blob, url: URL.createObjectURL(blob), mine: true, want: kind === 'photo' || settings.saveRemote, sent: false, got: false };
+    blob, url: URL.createObjectURL(blob), mine: true, want: (kind === 'photo' && !(link.conn && link.conn.relay)) || settings.saveRemote, sent: false, got: false };
   if (kind === 'photo') {
-    try { const img = new Image(); img.src = p.url; await img.decode(); p.w = img.naturalWidth; p.h = img.naturalHeight; p.thumb = snap(img, p.w, p.h); } catch { /* bez miniatury */ }
+    try { const img = new Image(); img.src = p.url; await img.decode(); p.w = img.naturalWidth; p.h = img.naturalHeight; p.thumb = snap(img, p.w, p.h); if (link.conn && link.conn.relay) p.big = snap(img, p.w, p.h, 720); } catch { /* bez miniatury */ }
   }
   items.push(p);
   if (settings.saveCam) savePhoto(p);
@@ -893,8 +1023,8 @@ async function addMine(blob, kind, extra) {
 }
 
 function announce(p) {
-  const { id, kind, name, type, size, w, h, dur, thumb } = p;
-  send({ t: 'item', i: { id, kind, name, type, size, w, h, dur, thumb } });
+  const { id, kind, name, type, size, w, h, dur, thumb, big } = p;
+  send({ t: 'item', i: { id, kind, name, type, size, w, h, dur, thumb, big } });
 }
 
 function addRemoteItem(i) {
@@ -921,6 +1051,7 @@ async function pump() {
       if (!p || !link.ready || rec) break;    // w trakcie nagrania nie obciążamy telefonu
       p.sent = true;
       raw(c, { t: 'file', id: p.id, size: p.size });
+      if (c.relay) { await pushRelay(p, c); continue; }
       for (let o = 0; o < p.size && link.conn === c; o += CHUNK) {
         const buf = await p.blob.slice(o, o + CHUNK).arrayBuffer();
         while (link.conn === c && c.dataChannel.bufferedAmount > 512 * 1024) await sleep(10);
@@ -932,11 +1063,36 @@ async function pump() {
   pumping = false;
 }
 
+/* Przez internet kawałki mogą ginąć, więc każdy ma pozycję, a odbiorca potwierdza, ile ma. */
+let tx = null;
+async function pushRelay(p, c) {
+  const PART = 32 * 1024, WINDOW = 256 * 1024;
+  const t = tx = { id: p.id, acked: 0, sent: 0, at: Date.now(), wake: null };
+  while (t.acked < p.size && link.conn === c && !rec) {
+    if (Date.now() - t.at > 5000) { t.sent = t.acked; t.at = Date.now(); } // cisza: wysyłamy od ostatniego potwierdzenia
+    if (t.sent < p.size && t.sent - t.acked < WINDOW) {
+      const body = new Uint8Array(await p.blob.slice(t.sent, t.sent + PART).arrayBuffer()), u = new Uint8Array(body.length + 7);
+      u[0] = 3;                               // rodzaj, potem 6 bajtów pozycji
+      new DataView(u.buffer).setUint16(1, Math.floor(t.sent / 4294967296)); new DataView(u.buffer).setUint32(3, t.sent % 4294967296);
+      u.set(body, 7); c.dataChannel.send(u.buffer); t.sent += body.length;
+    } else await Promise.race([new Promise(ok => { t.wake = ok; }), sleep(300)]);
+  }
+  if (t.acked < p.size) p.sent = false;
+  tx = null;
+}
+
 async function onChunk(buf) {
-  const kind = new Uint8Array(buf, 0, 1)[0], body = new Uint8Array(buf, 1);
-  if (kind === 2) return onJpeg(body);
+  const kind = new Uint8Array(buf, 0, 1)[0];
+  if (kind === 2) return onJpeg(new Uint8Array(buf, 1));
   const m = incoming;
   if (!m) return;
+  let body = new Uint8Array(buf, 1);
+  if (kind === 3) {
+    const v = new DataView(buf), at = v.getUint16(1) * 4294967296 + v.getUint32(3);
+    if (at !== m.have) return send({ t: 'ack', id: m.id, have: m.have });
+    body = new Uint8Array(buf, 7);
+    send({ t: 'ack', id: m.id, have: m.have + body.byteLength });
+  }
   m.parts.push(body); m.have += body.byteLength;
   if (m.parts.length > 128) m.parts = [new Blob(m.parts)]; // długie filmy nie zalegają w pamięci
   if (m.have < m.size) return progress(m.have / m.size * 100, m.id);
@@ -965,7 +1121,7 @@ function renderGal() {
   const p = shown, film = p.kind === 'video', img = $('galImg'), v = $('galVid');
   const playable = film && p.blob;
   img.hidden = !!playable; v.hidden = !playable;
-  if (playable) { if (v.src !== p.url) v.src = p.url; } else { v.removeAttribute('src'); v.load(); img.src = p.url && !film ? p.url : p.thumb; }
+  if (playable) { if (v.src !== p.url) v.src = p.url; } else { v.removeAttribute('src'); v.load(); img.src = p.url && !film ? p.url : p.big || p.thumb; }
   $('galInfo').textContent = [film ? 'Film ' + clock(p.dur) : '', p.w ? `${p.w} × ${p.h}` : '', bytes(p.size)].filter(Boolean).join(', ');
   $('galStrip').replaceChildren(...items.map((q, i) => {
     const b = document.createElement('button');
@@ -1002,6 +1158,7 @@ function renderMain() {
   const film = settings.mode === 'video', running = isCam ? (rec && { t0: rec.t0 }) : recState;
   $('who').textContent = !on ? 'Brak połączenia' : isCam ? `Aparat. Steruje ${other}` : `Pilot. ${film ? 'Nagrywa' : 'Zdjęcia robi'} ${other}`;
   $('spec').textContent = on && film && s.film && s.fps ? `${s.res}, ${s.fps} kl./s` + (+settings.fps === 60 && s.fps < 45 ? '. Ten aparat nie daje tu 60.' : '') : '';
+  $('via').hidden = !(on && link.conn.relay);
   $('recTime').hidden = !running; if (running) $('recTime').textContent = clock(Date.now() - running.t0);
   document.body.classList.toggle('film', film); document.body.classList.toggle('recording', !!running);
   document.querySelectorAll('#mode input, #fps input, #timer input').forEach(i => { i.disabled = !!running || busy; });
@@ -1058,7 +1215,7 @@ function joinWith(code) {
     $('joinErr').textContent = 'To kod tego urządzenia. Wpisz kod z drugiego.'; return;
   }
   pair = { code, side: 'b', paired: false }; store.set('pair', pair);
-  saveRole(null, 0); link.waitFrom = Date.now(); link.answered = false;
+  saveRole(null, 0); link.waitFrom = Date.now(); link.answered = false; link.why = '';
   $('joinErr').textContent = '';
   net('Łączę…');
   forceCode = false;
@@ -1090,6 +1247,7 @@ document.querySelectorAll('[data-act]').forEach(b => b.addEventListener('click',
   if (b.dataset.act === 'settings') {
     renderSettings(); $('stateInfo').textContent = 'Stan: ' + state(); $('set').showModal();
     route().then(t => { $('stateInfo').textContent += t; });
+    checkLan().then(() => { $('lanTip').hidden = !(link.ready && link.conn.relay && (lan === 'denied' || lan === 'prompt')); });
   }
 }));
 document.querySelectorAll('[data-close]').forEach(b => b.addEventListener('click', () => b.closest('dialog').close()));
@@ -1144,6 +1302,6 @@ if (!window.isSecureContext) {
   const joined = fromHash();
   showIdle();
   if (!joined) startLink();
-  checkReach();
+  checkReach(); checkLan();
 }
 })();

@@ -12,7 +12,7 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="icon-192.png">
-<link rel="stylesheet" href="style.css?v=4">
+<link rel="stylesheet" href="style.css?v=5">
 </head>
 <body data-view="start">
 
@@ -115,6 +115,7 @@
         <p class="who" id="who"></p>
         <p class="who rec" id="recTime" role="timer" hidden></p>
         <p class="who spec" id="spec"></p>
+        <p class="who spec" id="via" hidden>Przez internet, podgląd wolniejszy</p>
       </div>
       <button class="ico" type="button" data-act="settings" aria-label="Ustawienia"><svg viewBox="0 0 24 24"><use href="#i-set"/></svg></button>
     </div>
@@ -195,6 +196,7 @@
   <label class="opt"><input type="checkbox" data-set="mic"><span><b>Nagrywaj dźwięk w filmach</b><small>Aparat zapyta o zgodę na mikrofon</small></span></label>
   <label class="opt"><input type="checkbox" data-set="sound"><span><b>Sygnały w aparacie</b><small>Odliczanie, trzask migawki, start filmu</small></span></label>
   <button class="btn" type="button" data-act="unpair">Rozłącz i sparuj od nowa</button>
+  <p class="note" id="lanTip" hidden>Urządzenia łączą się teraz przez internet. Połączenie bezpośrednie będzie szybsze, jeśli w uprawnieniach tej strony (ikona obok adresu) zezwolisz na dostęp do sieci lokalnej i ją odświeżysz.</p>
   <p class="tiny" id="stateInfo"></p>
 </dialog>
 
@@ -214,6 +216,7 @@
 
 <script src="lib/peerjs.min.js"></script>
 <script src="lib/qrcode.js"></script>
-<script src="app.js?v=4"></script>
+<script src="relay.js?v=5"></script>
+<script src="app.js?v=5"></script>
 </body>
 </html>

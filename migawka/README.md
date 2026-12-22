@@ -28,18 +28,24 @@ Gdy urządzenia długo się szukają, na ekranie pojawia się opis stanu (wersja
 - Filmy: 1080p, 30 lub 60 kl./s. Na ekranie widać, ile klatek aparat naprawdę daje. Wiele telefonów udostępnia przeglądarce tylko 30.
 - Film zostaje w aparacie. Pilot pokazuje miniaturę i pobiera plik na żądanie albo od razu, jeśli włączysz „Zapisuj też w pilocie”.
 - Gdy zwykły podgląd wideo nie ruszy w kilka sekund, włącza się zapasowy, około 9 klatek na sekundę.
-- Internet jest potrzebny do odnalezienia się urządzeń. Oba powinny być w tej samej sieci Wi-Fi, bo aplikacja nie ma serwera pośredniczącego.
+- Internet jest potrzebny do odnalezienia się urządzeń. Najszybciej działa w tej samej sieci Wi-Fi, bo urządzenia łączą się wtedy bezpośrednio.
+- Gdy połączenie bezpośrednie się nie uda (blokuje je przeglądarka albo router), po kilku sekundach włącza się droga przez internet. Podgląd ma wtedy około 6 do 9 klatek na sekundę, a pełne pliki przesyłają się na pilota po dotknięciu „Pobierz”. Gdy przeszkoda zniknie, Migawka sama wraca do połączenia bezpośredniego.
 
 ## Przeglądarka
 
-Najpewniej działa Chrome na obu urządzeniach. Brave może ukrywać adres urządzenia w sieci domowej i wtedy połączenie bezpośrednie się nie udaje. Migawka sprawdza to po otwarciu i pokazuje wskazówkę. W Brave na Androidzie: Ustawienia, Brave Shields & privacy, WebRTC IP handling policy, opcja Default.
+Najpewniej działa Chrome na obu urządzeniach. Brave może ukrywać adres urządzenia w sieci domowej, a Chrome może wymagać zgody na dostęp do sieci lokalnej. Wtedy działa droga przez internet. W Brave na Androidzie: Ustawienia, Brave Shields & privacy, WebRTC IP handling policy, opcja Default.
 
 ## Prywatność
 
-Obraz i zdjęcia idą między urządzeniami szyfrowanym połączeniem WebRTC i nigdzie się nie zapisują. Publiczny serwer PeerJS pomaga urządzeniom się tylko odnaleźć. Kod parowania zna tylko para urządzeń: kto go ma, może się połączyć, więc nie udostępniaj zrzutu ekranu z kodem.
+Obraz i pliki idą między urządzeniami szyfrowanym połączeniem WebRTC. Publiczny serwer PeerJS pomaga im się tylko odnaleźć.
+
+Droga zapasowa prowadzi przez publiczne, darmowe serwery MQTT (EMQX, HiveMQ, Mosquitto, shiftr.io). Wszystko, co przez nie przechodzi, jest wcześniej szyfrowane (AES-256-GCM) kluczem wyliczonym z kodu parowania, więc serwer widzi tylko zaszyfrowane dane, ich rozmiar i adresy internetowe urządzeń. Na ekranie widać wtedy napis „Przez internet”.
+
+Kto zna kod parowania, może się połączyć, więc nie udostępniaj zrzutu ekranu z kodem.
 
 ## Pliki
 
 - `index.html`, `style.css`, `app.js`: aplikacja, bez budowania
+- `relay.js`: droga zapasowa przez internet (mały klient MQTT)
 - `lib/`: [PeerJS](https://peerjs.com) 1.5.5 i [qrcode-generator](https://github.com/kazuhikoarase/qrcode-generator) 2.0.4 (MIT)
 - `fonts/`: Barlow Semi Condensed (OFL)
