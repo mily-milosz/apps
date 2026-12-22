@@ -15,7 +15,9 @@ Aparat w przeglądarce wymaga https, więc plik otwarty z dysku nie zadziała.
 2. Wybierz, które urządzenie robi zdjęcia.
 3. Przy pierwszym użyciu aparatu zezwól na dostęp (w trybie Film także do mikrofonu). Przy drugim zdjęciu Chrome może zapytać o pobieranie wielu plików: też zezwól.
 
-Następnym razem wystarczy otworzyć stronę na obu urządzeniach.
+Następnym razem wystarczy otworzyć stronę na obu urządzeniach. Na każdym działa jedna karta: ta otwarta ostatnio. Starsze same ustępują.
+
+Gdy urządzenia długo się szukają, na ekranie pojawia się opis stanu (wersja, serwer, odpowiedź drugiej strony).
 
 ## Co warto wiedzieć
 

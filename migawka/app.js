@@ -11,7 +11,7 @@
 (() => {
 'use strict';
 
-const V = 2;                                  // wersja protokołu; oba urządzenia muszą mieć tę samą
+const V = 3;                                  // wersja protokołu; oba urządzenia muszą mieć tę samą
 const $ = id => document.getElementById(id);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const withTimeout = (p, ms) => Promise.race([p, sleep(ms).then(() => { throw new Error('timeout'); })]);
@@ -19,8 +19,8 @@ const withTimeout = (p, ms) => Promise.race([p, sleep(ms).then(() => { throw new
 /* ------------------------------------------------------------ pamięć */
 
 const store = {
-  get(k, d) { try { const v = localStorage.getItem('migawka.' + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
-  set(k, v) { try { localStorage.setItem('migawka.' + k, JSON.stringify(v)); } catch { /* tryb prywatny */ } },
+  get(k, d) { try { const v = localStorage.getItem('migawka3.' + k) ?? localStorage.getItem('migawka.' + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem('migawka3.' + k, JSON.stringify(v)); } catch { /* tryb prywatny */ } },
 };
 
 const ALPHABET = '23456789ABCDEFGHJKMNPQRSTVWXYZ'; // bez 0/O, 1/I/L, U
@@ -40,10 +40,8 @@ const validCode = s => s.length === CODE_LEN && [...s].every(c => ALPHABET.inclu
 const showCode = s => s.slice(0, 5) + ' ' + s.slice(5);
 
 let pair = store.get('pair', null);          // {code, side:'a'|'b', paired}
-if (!pair || !validCode(pair.code)) { pair = { code: newCode(), side: 'a', paired: false }; store.set('pair', pair); }
-
-let token = store.get('token', null);        // pozwala odzyskać ten sam adres po odświeżeniu
-if (!token) { token = newCode() + newCode(); store.set('token', token); }
+if (!pair || !validCode(pair.code)) pair = { code: newCode(), side: 'a', paired: false };
+store.set('pair', pair);
 
 let role = store.get('role', { r: null, rev: 0 });
 let settings = Object.assign(
@@ -94,88 +92,129 @@ function toast(text, ms = 3500) {
   clearTimeout(toastT); toastT = setTimeout(() => { $('toast').hidden = true; }, ms);
 }
 
+/* ------------------------------------------------------------ jedna aktywna karta */
+
+/* Każde zeskanowanie kodu otwiera nową kartę. Działa zawsze najnowsza,
+ * starsze puszczają aparat i połączenie, żeby jej nie przeszkadzać. */
+const page = newCode();
+let dormant = false;
+const tabs = 'BroadcastChannel' in window ? new BroadcastChannel('migawka3') : null;
+if (tabs) {
+  tabs.onmessage = e => { if (e.data && e.data.page && e.data.page !== page) sleepTab(); };
+  tabs.postMessage({ page });
+}
+function sleepTab() {
+  if (dormant) return;
+  dormant = true;
+  link.gen++; clearTimeout(link.restartT);
+  link.ready = false; link.conn = null;
+  document.querySelectorAll('dialog[open]').forEach(d => d.close());
+  frames(false); countdownStop(); closeVideo(); closeCamera();
+  if (link.peer) { try { link.peer.destroy(); } catch { /* */ } link.peer = null; }
+  show('dormant');
+}
+
 /* ------------------------------------------------------------ łącze */
 
+/* Strona "a" (ta, która pokazała kod) czeka pod jednym z kilku adresów, strona "b"
+ * dzwoni pod wszystkie. Gdy adres trzyma jeszcze stare, martwe połączenie, "a" bierze
+ * następny, zamiast czekać, aż serwer je zwolni. "b" ma za każdym razem nowy adres. */
 const PEER_OPTS = window.MIGAWKA_PEER || {};
 const ICE = { iceServers: [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] }] };
+const SLOTS = 4;
 
-const link = { gen: 0, peer: null, conn: null, pending: null, ready: false, seen: 0, ids: null, restartT: 0, since: 0 };
+const link = { gen: 0, peer: null, conn: null, tries: new Map(), ready: false, seen: 0, ids: null, restartT: 0, since: 0, slot: 0, server: false, rounds: 0, answered: false, waitFrom: Date.now() };
 
 async function derive(code) {
-  const h = async s => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode('migawka1:' + s + ':' + code)))]
+  const h = async s => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode('migawka3:' + s + ':' + code)))]
     .map(b => b.toString(16).padStart(2, '0')).join('').slice(0, 32);
-  const [ia, ib, pa, pb] = await Promise.all(['id-a', 'id-b', 'proof-a', 'proof-b'].map(h));
-  return pair.side === 'a'
-    ? { me: 'migawka-' + ia, other: 'migawka-' + ib, myProof: pa, otherProof: pb }
-    : { me: 'migawka-' + ib, other: 'migawka-' + ia, myProof: pb, otherProof: pa };
+  const [base, pa, pb] = await Promise.all(['id', 'proof-a', 'proof-b'].map(h));
+  return { base: 'migawka-' + base, myProof: pair.side === 'a' ? pa : pb, otherProof: pair.side === 'a' ? pb : pa };
 }
 
 async function startLink() {
+  if (dormant) return;
   const gen = ++link.gen;
   clearTimeout(link.restartT); link.restartT = 0;
   if (link.peer) { const p = link.peer; link.peer = null; try { p.destroy(); } catch { /* już zamknięte */ } }
-  link.conn = link.pending = null; link.ready = false; link.since = Date.now();
+  link.conn = null; link.tries.clear(); link.ready = link.server = false; link.since = Date.now();
 
   const ids = await derive(pair.code);
   if (gen !== link.gen) return;
   link.ids = ids;
   if (!navigator.onLine) net('To urządzenie nie ma internetu. Włącz Wi-Fi albo dane komórkowe.', true);
 
-  const peer = link.peer = new Peer(ids.me, { debug: 0, token, config: ICE, ...PEER_OPTS });
+  const me = pair.side === 'a' ? `${ids.base}-${link.slot}` : `${ids.base}-b-${newCode()}`;
+  const peer = link.peer = new Peer(me, { debug: 0, config: ICE, ...PEER_OPTS });
   const live = () => gen === link.gen;
+  setTimeout(() => { if (live() && !link.server && !link.ready) { nextSlot(); restartLink(0); } }, 8000); // serwer milczy
 
   peer.on('open', () => {
     if (!live()) return;
-    if (!link.ready) net(pair.paired ? 'Szukam drugiego urządzenia…' : 'Kod gotowy. Czekam na drugie urządzenie…');
-    if (pair.side === 'b' && !link.ready) dial(gen);
+    link.server = true;
+    if (link.ready) return;
+    waitingText();
+    if (pair.side === 'b') dialAll(gen);
   });
   peer.on('connection', c => { if (live() && pair.side === 'a') bind(c, gen); else c.close(); });
   peer.on('disconnected', () => {
     if (!live()) return;
-    if (!link.ready) return restartLink(2000);
+    link.server = false;
+    if (!link.ready) return restartLink(1500);
     setTimeout(() => { if (live() && link.ready && !peer.destroyed && peer.disconnected) peer.reconnect(); }, 4000);
   });
   peer.on('error', e => {
     if (!live()) return;
-    if (e.type === 'peer-unavailable') {
-      const c = link.pending; link.pending = null;
-      if (c) c.close();
-      net(pair.paired ? 'Szukam drugiego urządzenia…' : 'Drugie urządzenie nie odpowiada. Sprawdź kod i czy Migawka jest na nim otwarta.');
-      setTimeout(() => { if (live() && !link.ready) dial(gen); }, 2500);
+    if (e.type === 'peer-unavailable') {      // pod tym adresem nikogo nie ma
+      for (const c of [...link.tries.keys()]) if (String(e.message).includes(c.peer)) { link.tries.delete(c); c.close(); }
       return;
     }
     if (link.ready) return;
-    if (e.type === 'unavailable-id') net('Ten kod jest już używany przez inne urządzenie. Zamknij tam Migawkę albo sparuj od nowa.', true);
-    else if (e.type === 'browser-incompatible') return net('Ta przeglądarka nie obsługuje połączeń między urządzeniami. Użyj Chrome.', true);
-    else net('Nie mogę się połączyć z internetem. Próbuję dalej…', true);
-    restartLink(4000);
+    if (e.type === 'unavailable-id') { nextSlot(); return restartLink(200); }
+    if (e.type === 'browser-incompatible') return net('Ta przeglądarka nie obsługuje połączeń między urządzeniami. Użyj Chrome.', true);
+    net('Nie mogę się połączyć z internetem. Próbuję dalej…', true);
+    restartLink(3000);
   });
 }
 
+function nextSlot() { link.slot = (link.slot + 1) % SLOTS; }
+
+function waitingText() {
+  net(pair.paired ? 'Szukam drugiego urządzenia…' : pair.side === 'a' ? 'Kod gotowy. Czekam na drugie urządzenie…' : 'Łączę…');
+}
+
 function restartLink(ms) {
-  if (link.restartT) return;
+  if (link.restartT || dormant) return;
   link.restartT = setTimeout(() => { link.restartT = 0; startLink(); }, ms);
 }
 
-function dial(gen) {
-  if (gen !== link.gen || link.ready || link.pending || !link.peer || link.peer.disconnected) return;
-  const c = link.peer.connect(link.ids.other, { serialization: 'raw', reliable: true });
-  if (!c) return restartLink(1500);
-  bind(c, gen);
-  setTimeout(() => {                          // ani odmowy, ani połączenia — zaczynamy od zera
-    if (gen === link.gen && !link.ready && link.pending === c) {
-      net('Urządzenia się widzą, ale sieć blokuje połączenie. Podłącz oba do tego samego Wi-Fi.', true);
-      restartLink(2500);
-    }
-  }, 14000);
+function dialAll(gen) {
+  if (gen !== link.gen || link.ready || !link.peer || link.peer.disconnected || link.peer.destroyed) return;
+  link.rounds++;
+  const busyIds = new Set([...link.tries.keys()].map(c => c.peer));
+  for (let i = 0; i < SLOTS; i++) {
+    const id = `${link.ids.base}-${i}`;
+    if (busyIds.has(id)) continue;
+    const c = link.peer.connect(id, { serialization: 'raw', reliable: true });
+    if (c) bind(c, gen);
+  }
+  clearTimeout(link.dialT); link.dialT = setTimeout(() => dialAll(gen), 4000);
 }
 
 function bind(c, gen) {
   let authed = false;
   const live = () => gen === link.gen;
-  link.pending = c;
-  if (pair.side === 'a') setTimeout(() => { if (live() && link.pending === c) link.pending = null; }, 12000);
-  const hello = () => raw(c, { t: 'hello', v: V, proof: link.ids.myProof, kind: myKind, role, settings });
+  link.tries.set(c, Date.now());
+  const drop = () => { link.tries.delete(c); c.close(); };
+  const waiting = () => live() && link.tries.has(c);
+  const answered = () => c.peerConnection && c.peerConnection.remoteDescription;
+  setTimeout(() => { if (waiting() && !answered()) drop(); }, 3500);  // nikt nie odebrał, dzwonimy jeszcze raz
+  setTimeout(() => {
+    if (!waiting()) return;
+    if (!authed && !link.ready) link.answered = true; // odebrał, a mimo to nie ma połączenia
+    drop();
+  }, 15000);
+  const hello = () => raw(c, { t: 'hello', v: V, page, proof: link.ids.myProof, kind: myKind, role, settings });
   c.on('open', () => { if (live()) hello(); });
   c.on('data', d => {
     if (!live()) return;
@@ -189,18 +228,19 @@ function bind(c, gen) {
       setTimeout(() => c.close(), 300);
       return;
     }
-    authed = true;
+    if (link.ready && link.conn && link.conn !== c && Date.now() - link.seen < 3000 && m.page === link.otherPage) { link.tries.delete(c); return c.close(); } // drugi raz to samo
+    authed = true; link.otherPage = m.page;
     const old = link.conn;
-    link.conn = c; link.pending = null; link.seen = Date.now();
+    link.conn = c; link.tries.delete(c); link.seen = Date.now();
     if (old && old !== c) try { old.close(); } catch { /* */ }
+    for (const x of link.tries.keys()) x.close();
+    link.tries.clear();
     onReady(m);
   });
   const gone = () => {
     if (!live()) return;
-    if (link.conn === c) return lost();
-    if (link.pending !== c) return;
-    link.pending = null;
-    if (pair.side === 'b') setTimeout(() => dial(gen), 2500);
+    if (link.conn === c) return lost(true);
+    link.tries.delete(c);
   };
   c.on('close', gone);
   c.on('error', gone);
@@ -210,7 +250,7 @@ function raw(c, obj) { try { c.dataChannel.send(JSON.stringify(obj)); return tru
 const send = obj => link.ready && raw(link.conn, obj);
 
 function onReady(m) {
-  link.ready = true; forceCode = false;
+  link.ready = true; forceCode = false; link.answered = false; link.rounds = 0;
   incoming = null;
   if (!pair.paired) { pair.paired = true; store.set('pair', pair); }
   otherKind = m.kind === 'tablet' ? 'tablet' : 'telefon'; store.set('otherKind', otherKind);
@@ -229,27 +269,43 @@ function onReady(m) {
   keepAwake();
 }
 
-function lost() {
-  link.ready = false; link.conn = null; incoming = null;
+function lost(clean) {
+  link.ready = false; link.conn = null; incoming = null; link.waitFrom = Date.now();
   closeVideo();
   countdownStop();
   if (role.r === 'remote') recState = null;
   showIdle();
   net('Połączenie przerwane. Łączę ponownie…');
-  startLink();
+  const p = link.peer;
+  if (clean && p && !p.disconnected && !p.destroyed) { // druga strona się rozłączyła, serwer nadal nas słyszy
+    link.since = Date.now();
+    if (pair.side === 'b') dialAll(link.gen);
+  } else startLink();
 }
 
 setInterval(() => {
   if (link.ready) {
     send({ t: 'ping' });
     if (Date.now() - link.seen > 9000) lost();
-  } else if (link.peer && !link.pending && !link.restartT && Date.now() - link.since > 45000 && !document.hidden) {
-    startLink();                              // odśwież uśpione gniazdo po długim czekaniu
+  } else if (!dormant && !document.hidden) {
+    if (link.peer && !link.tries.size && !link.restartT && Date.now() - link.since > 40000) startLink(); // odśwież gniazdo po długim czekaniu
+    waitInfo();
   }
 }, 2000);
 
+// po kilkunastu sekundach mówimy, co konkretnie nie działa
+function waitInfo() {
+  const s = Math.round((Date.now() - link.waitFrom) / 1000);
+  const text = s < 14 ? '' : `wersja ${V}, ${pair.side === 'a' ? 'czeka' : 'dzwoni'}, serwer: ${link.server ? 'jest' : 'brak'}, próby: ${link.rounds}, odpowiedź: ${link.answered ? 'jest' : 'brak'}`;
+  document.querySelectorAll('[data-info]').forEach(e => { e.textContent = text; });
+  if (s < 14 || !link.server) return;
+  if (link.answered) net('Urządzenia się widzą, ale nie mogą się połączyć bezpośrednio. Wyłącz VPN i sieć dla gości, oba podłącz do tego samego Wi-Fi.', true);
+  else if (pair.side === 'b') net('Drugie urządzenie nie odpowiada. Otwórz na nim Migawkę albo odśwież tam stronę. Jeśli to nie pomoże, sparuj od nowa.');
+}
+
 let hiddenAt = 0;
 document.addEventListener('visibilitychange', () => {
+  if (dormant) return;
   if (document.hidden) { hiddenAt = Date.now(); return; }
   keepAwake();
   if (link.ready) { if (Date.now() - link.seen > 5000) setTimeout(() => { if (link.ready && Date.now() - link.seen > 5000) lost(); }, 1500); }
@@ -260,6 +316,7 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 addEventListener('online', () => { if (!link.ready) startLink(); });
+$('useHere').addEventListener('click', () => location.reload());
 addEventListener('pagehide', () => { try { link.peer && link.peer.destroy(); } catch { /* */ } });
 addEventListener('pageshow', e => { if (e.persisted) location.reload(); });
 
@@ -961,7 +1018,7 @@ function joinWith(code) {
     $('joinErr').textContent = 'To kod tego urządzenia. Wpisz kod z drugiego.'; return;
   }
   pair = { code, side: 'b', paired: false }; store.set('pair', pair);
-  saveRole(null, 0);
+  saveRole(null, 0); link.waitFrom = Date.now(); link.answered = false;
   $('joinErr').textContent = '';
   net('Łączę…');
   forceCode = false;
@@ -974,7 +1031,7 @@ function unpair() {
   closeVideo(); closeCamera();
   pair = { code: newCode(), side: 'a', paired: false }; store.set('pair', pair);
   saveRole(null, 0);
-  forceCode = true; net('');
+  forceCode = true; net(''); link.waitFrom = Date.now(); link.answered = false;
   startLink(); showIdle();
 }
 

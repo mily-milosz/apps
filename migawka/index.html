@@ -12,7 +12,7 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="icon-192.png">
-<link rel="stylesheet" href="style.css?v=2">
+<link rel="stylesheet" href="style.css?v=3">
 </head>
 <body data-view="start">
 
@@ -34,6 +34,7 @@
       <p class="err" id="joinErr" role="alert"></p>
     </form>
     <p class="net" data-net aria-live="polite"></p>
+    <p class="tiny" data-info></p>
   </div>
 </main>
 
@@ -43,10 +44,20 @@
     <h1 id="waitTitle">Czekam na drugie urządzenie</h1>
     <p class="lead" id="waitLead">Otwórz na nim Migawkę. Połączą się same.</p>
     <p class="net" data-net aria-live="polite"></p>
+    <p class="tiny" data-info></p>
     <div class="col">
       <button class="btn" type="button" data-act="showcode" id="showCode">Pokaż kod parowania</button>
       <button class="btn" type="button" data-act="unpair">Sparuj od nowa</button>
     </div>
+  </div>
+</main>
+
+<!-- Starsza karta ustępuje nowszej -->
+<main class="view plate" id="v-dormant">
+  <div class="wait">
+    <h1>Migawka działa w nowszej karcie</h1>
+    <p class="lead">Tę możesz zamknąć.</p>
+    <button class="btn" type="button" id="useHere">Używaj tutaj</button>
   </div>
 </main>
 
@@ -175,6 +186,6 @@
 
 <script src="lib/peerjs.min.js"></script>
 <script src="lib/qrcode.js"></script>
-<script src="app.js?v=2"></script>
+<script src="app.js?v=3"></script>
 </body>
 </html>
