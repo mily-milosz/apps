@@ -208,6 +208,8 @@ dialog{border:0;padding:0;color:inherit;max-width:none;max-height:none}
 
 /* --- ustawienia --- */
 .sheet{width:min(100%,460px);max-height:100%;margin:auto auto 0;border-radius:12px 12px 0 0;padding:18px 20px calc(22px + var(--sab));color:var(--ink);overflow:auto}
+#ask p{margin-top:10px}
+#ask .btn+.btn{margin-top:10px}
 .sheet::backdrop{background:rgba(0,0,0,.55)}
 .sheet-top{display:flex;justify-content:space-between;align-items:center}
 .opt{display:flex;gap:14px;align-items:flex-start;padding:13px 0;border-bottom:1.5px solid var(--satin-lo);cursor:pointer}

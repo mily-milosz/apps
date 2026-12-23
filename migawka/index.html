@@ -12,7 +12,7 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="icon-192.png">
-<link rel="stylesheet" href="style.css?v=5">
+<link rel="stylesheet" href="style.css?v=6">
 </head>
 <body data-view="start">
 
@@ -183,6 +183,17 @@
   </div>
 </dialog>
 
+<!-- Potwierdzenie parowania z linku -->
+<dialog class="sheet plate" id="ask" aria-labelledby="askH">
+  <h2 id="askH">Połączyć z drugim urządzeniem?</h2>
+  <p class="code" id="askCode"></p>
+  <p>Połącz tylko wtedy, gdy ten sam kod widzisz teraz na swoim drugim urządzeniu.</p>
+  <p class="note">Po połączeniu tamto urządzenie może oglądać obraz z tego aparatu, robić zdjęcia i nagrywać filmy z dźwiękiem.</p>
+  <p class="note" id="askOld" hidden>Obecne sparowanie zostanie zastąpione.</p>
+  <button class="btn solid" type="button" id="askYes">Kod się zgadza, połącz</button>
+  <button class="btn" type="button" data-close autofocus>Nie łącz</button>
+</dialog>
+
 <!-- Ustawienia -->
 <dialog class="sheet plate" id="set" aria-labelledby="setH">
   <div class="sheet-top">
@@ -216,7 +227,7 @@
 
 <script src="lib/peerjs.min.js"></script>
 <script src="lib/qrcode.js"></script>
-<script src="relay.js?v=5"></script>
-<script src="app.js?v=5"></script>
+<script src="relay.js?v=6"></script>
+<script src="app.js?v=6"></script>
 </body>
 </html>

@@ -11,7 +11,7 @@ Aparat w przeglądarce wymaga https, więc plik otwarty z dysku nie zadziała.
 
 ## Używanie
 
-1. Otwórz stronę na jednym urządzeniu i zeskanuj kod QR aparatem drugiego (albo przepisz kod). Tylko raz.
+1. Otwórz stronę na jednym urządzeniu i zeskanuj kod QR aparatem drugiego (albo przepisz kod), porównaj kod i potwierdź. Tylko raz.
 2. Wybierz, które urządzenie robi zdjęcia.
 3. Przy pierwszym użyciu aparatu zezwól na dostęp (w trybie Film także do mikrofonu). Przy drugim zdjęciu Chrome może zapytać o pobieranie wielu plików: też zezwól.
 
@@ -42,6 +42,8 @@ Obraz i pliki idą między urządzeniami szyfrowanym połączeniem WebRTC. Publi
 Droga zapasowa prowadzi przez publiczne, darmowe serwery MQTT (EMQX, HiveMQ, Mosquitto, shiftr.io). Wszystko, co przez nie przechodzi, jest wcześniej szyfrowane (AES-256-GCM) kluczem wyliczonym z kodu parowania, więc serwer widzi tylko zaszyfrowane dane, ich rozmiar i adresy internetowe urządzeń. Na ekranie widać wtedy napis „Przez internet”.
 
 Kto zna kod parowania, może się połączyć, więc nie udostępniaj zrzutu ekranu z kodem.
+
+Link z kodem nie łączy sam: Migawka pokazuje kod i czeka na potwierdzenie. Potwierdź tylko wtedy, gdy ten sam kod widać na Twoim drugim urządzeniu.
 
 ## Pliki
 

@@ -14,7 +14,7 @@
 'use strict';
 
 const V = 5;                                  // wersja protokołu; oba urządzenia muszą mieć tę samą
-const BUILD = 5;                              // numer wydania, tylko do opisu stanu
+const BUILD = 6;                              // numer wydania, tylko do opisu stanu
 const $ = id => document.getElementById(id);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const withTimeout = (p, ms) => Promise.race([p, sleep(ms).then(() => { throw new Error('timeout'); })]);
@@ -1284,24 +1284,42 @@ $('galShare').addEventListener('click', () => navigator.share({ files: [new File
 
 /* ------------------------------------------------------------ start */
 
+/* Link z kodem może podesłać każdy, a zgodę na aparat przeglądarka już pamięta.
+ * Dlatego sam link niczego nie zmienia: łączymy dopiero po potwierdzeniu,
+ * a do tego czasu działa dotychczasowe sparowanie. */
+let asked = null;
 function fromHash() {
   const m = /[#&]p=([0-9A-Za-z]+)/.exec(location.hash);
-  if (!m) return false;
+  if (!m) return;
   history.replaceState(null, '', location.pathname + location.search);
   const code = cleanCode(m[1]);
-  if (!validCode(code) || code === pair.code) return false;
-  joinWith(code);
-  return true;
+  if (!validCode(code) || code === pair.code) return;
+  asked = code;
+  $('askCode').textContent = showCode(code);
+  $('askOld').hidden = !pair.paired;
+  $('askYes').disabled = true;                // chwila przerwy, żeby nie zatwierdzić przypadkowym stuknięciem
+  setTimeout(() => { $('askYes').disabled = false; }, 800);
+  if (!$('ask').open) $('ask').showModal();
 }
-addEventListener('hashchange', () => { if (fromHash()) { closeVideo(); closeCamera(); show('start'); showIdle(); } });
+$('askYes').addEventListener('click', () => {
+  const code = asked;
+  $('ask').close();
+  if (!code || dormant) return;
+  document.querySelectorAll('dialog[open]').forEach(d => d.close());
+  frames(false); countdownStop(); closeVideo(); closeCamera();
+  show('start');
+  joinWith(code);
+});
+$('ask').addEventListener('close', () => { asked = null; });
+addEventListener('hashchange', () => { if (dormant) location.reload(); else fromHash(); });
 
 renderSettings();
 if (!window.isSecureContext) {
   renderPair(); show('pair'); net('Ta strona musi być otwarta przez https, inaczej aparat nie zadziała.', true);
 } else {
-  const joined = fromHash();
   showIdle();
-  if (!joined) startLink();
+  startLink();
+  fromHash();
   checkReach(); checkLan();
 }
 })();
